@@ -1,0 +1,6 @@
+# MarketPilot V4 — GitHub constituent and calendar setup
+1. Download the actual BSE 500 constituent CSV from BSE and commit it as data/bse500.csv inside the app directory, OR set BSE500_CSV_URL to its raw.githubusercontent.com HTTPS URL in Streamlit Secrets. Public raw URLs only; private repository authentication is not implemented. Manual upload remains available.
+2. The configured remote CSV is downloaded on demand, cached for 24 hours in Streamlit and saved as a last-known-good snapshot where storage is writable. Cached download time is not the constituent effective date. Streamlit local disk may be ephemeral.
+3. NSE 500 uses the existing Nifty Indices official CSV endpoint. BSE and NSE memberships are not interchangeable.
+4. exchange-calendars XBOM provides the baseline calendar. NSE cash-market holiday API is queried with a requests session. The optional EXCHANGE_CALENDAR_CSV_URL override remains supported. Conflicting holidays and special sessions require official confirmation. Library coverage and API availability vary; UNVERIFIED uses provisional normal hours.
+5. Reboot Streamlit to install the new dependency. Actual network endpoints, Zerodha and mobile runtime have not been tested in this environment.

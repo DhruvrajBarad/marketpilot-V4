@@ -1,0 +1,2 @@
+# Quality upgrade
+Live dashboard and strict scanner use Kite price/candles; separate research tabs still use external historical prices and research. News publisher metadata and UTC dates are not independent article verification. Fundamental retrieval time is not provider update time. REST health check is manual. Run python -m unittest discover -s tests from the app directory. Browser and production tests require deployment.
