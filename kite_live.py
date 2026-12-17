@@ -5,6 +5,7 @@ Analysis-only: this module intentionally exposes no order-placement methods.
 from __future__ import annotations
 
 import threading
+import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from typing import Any
@@ -14,11 +15,19 @@ import pandas as pd
 MAX_INSTRUMENTS_PER_SOCKET = 3000
 MAX_WEBSOCKET_CONNECTIONS = 3
 MAX_TOTAL_INSTRUMENTS = MAX_INSTRUMENTS_PER_SOCKET * MAX_WEBSOCKET_CONNECTIONS
+_HISTORY_LOCK = threading.Lock()
+_LAST_HISTORY = 0.0
+
+def normalize_sdk_timestamp(stamp):
+    """SDK decodes UNIX time using host-local datetime.fromtimestamp."""
+    if not isinstance(stamp, datetime):
+        return stamp
+    return stamp.astimezone(ZoneInfo("Asia/Kolkata"))
 
 
 def make_kite(api_key: str, access_token: str | None = None):
     from kiteconnect import KiteConnect
-    kite = KiteConnect(api_key=api_key)
+    kite = KiteConnect(api_key=api_key, timeout=10)
     if access_token:
         kite.set_access_token(access_token)
     return kite
@@ -48,7 +57,7 @@ def load_equity_instruments(api_key: str, access_token: str, exchanges=("NSE", "
         return pd.DataFrame(columns=["instrument_token", "exchange", "tradingsymbol", "name", "segment", "instrument_type"])
     data = pd.concat(frames, ignore_index=True)
     if "instrument_type" in data:
-        data = data[data["instrument_type"].astype(str).str.upper().eq("EQ")]
+        data = data[(data["instrument_type"].astype(str).str.upper().eq("EQ") | data.get("segment", pd.Series("", index=data.index)).astype(str).str.upper().eq("INDICES"))]
     data = data.drop_duplicates(subset=["exchange", "tradingsymbol"], keep="first")
     data["instrument_token"] = pd.to_numeric(data["instrument_token"], errors="coerce")
     data = data.dropna(subset=["instrument_token"])
@@ -96,12 +105,14 @@ class LiveTickerManager:
                 def on_ticks(ws, ticks):
                     now = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds")
                     with self._lock:
-                        if ticker not in self._tickers:
+                        if ws not in self._tickers:
                             return
                         for tick in ticks:
                             token = int(tick.get("instrument_token", 0))
                             if token in self._tokens:
                                 record = dict(tick)
+                                for key in ("exchange_timestamp", "last_trade_time"):
+                                    record[key] = normalize_sdk_timestamp(record.get(key))
                                 record["received_at"] = now
                                 self._ticks[token] = record
                                 self._update_one_minute_candle(token, record)
@@ -109,6 +120,9 @@ class LiveTickerManager:
                         self._message = f"Receiving live ticks; {len(self._tickers)} WebSocket(s), {len(self._ticks):,} instruments updated."
 
                 def on_connect(ws, response, subscribed=chunk):
+                    with self._lock:
+                        if ws not in self._tickers:
+                            return
                     ws.subscribe(subscribed)
                     ws.set_mode(ws.MODE_FULL, subscribed)
                     with self._lock:
@@ -117,12 +131,16 @@ class LiveTickerManager:
 
                 def on_close(ws, code, reason):
                     with self._lock:
+                        if ws not in self._tickers:
+                            return
                         if self._status != "STOPPING":
                             self._status = "DISCONNECTED"
                             self._message = f"WebSocket closed: {code} {reason}"
 
                 def on_error(ws, code, reason):
                     with self._lock:
+                        if ws not in self._tickers:
+                            return
                         self._status = "ERROR"
                         self._message = f"WebSocket error: {code} {reason}"
 
@@ -147,7 +165,7 @@ class LiveTickerManager:
         if not isinstance(stamp, datetime):
             return
         if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=ZoneInfo("Asia/Kolkata"))
+            stamp = normalize_sdk_timestamp(stamp)
         stamp = stamp.astimezone(ZoneInfo("Asia/Kolkata"))
         age = (datetime.now(ZoneInfo("Asia/Kolkata")) - stamp).total_seconds()
         if not -5 <= age <= 60:
@@ -172,6 +190,8 @@ class LiveTickerManager:
         if cumulative is not None:
             self._last_cumulative_volume[token] = cumulative
         current = self._current_candles.get(token)
+        if current is not None and bucket < current["Datetime"]:
+            return
         if current is None or current["Datetime"] != bucket:
             if current is not None:
                 self._candles.setdefault(token, []).append(current)
@@ -229,13 +249,26 @@ class LiveTickerManager:
 def fetch_historical_candles(api_key: str, access_token: str, instrument_token: int, days: int = 60, interval: str = "minute") -> pd.DataFrame:
     """Fetch on-demand historical candles for a selected instrument only."""
     kite = make_kite(api_key, access_token)
-    end = datetime.now().astimezone()
+    global _LAST_HISTORY
+    end = datetime.now(ZoneInfo("Asia/Kolkata"))
     start = end - timedelta(days=int(days))
-    rows = kite.historical_data(int(instrument_token), start, end, interval, continuous=False, oi=False)
+    limits = {"minute": 59, "3minute": 99, "5minute": 99, "10minute": 99,
+              "15minute": 199, "30minute": 199, "60minute": 399, "day": 365}
+    if interval not in limits or days <= 0:
+        raise ValueError("Unsupported historical request")
+    rows = []
+    cursor = start
+    while cursor < end:
+        chunk_end = min(end, cursor + timedelta(days=limits[interval]))
+        with _HISTORY_LOCK:
+            time.sleep(max(0, 0.36 - (time.monotonic() - _LAST_HISTORY)))
+            _LAST_HISTORY = time.monotonic()
+        rows.extend(kite.historical_data(int(instrument_token), cursor, chunk_end, interval, continuous=False, oi=False) or [])
+        cursor = chunk_end
     if not rows:
         return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
     frame = pd.DataFrame(rows)
-    frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
-    frame = frame.dropna(subset=["date"]).set_index("date").sort_index()
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce", utc=True).dt.tz_convert("Asia/Kolkata")
+    frame = frame.dropna(subset=["date"]).drop_duplicates("date", keep="last").set_index("date").sort_index()
     frame = frame.rename(columns={"open":"Open", "high":"High", "low":"Low", "close":"Close", "volume":"Volume"})
     return frame[["Open", "High", "Low", "Close", "Volume"]].apply(pd.to_numeric, errors="coerce").dropna(subset=["Open", "High", "Low", "Close"])

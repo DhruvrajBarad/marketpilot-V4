@@ -33,3 +33,22 @@ def tick_ages(tick, now):
         return round((now-x).total_seconds(),3) if x is not None else None
     return {"Receive Age (s)":age(receive),"Exchange Age (s)":age(exchange),
             "Trade Age (s)":age(trade),"Feed Latency (s)":round((receive-exchange).total_seconds(),3) if receive is not None and exchange is not None else None}
+
+def corroboration(items):
+    import re
+    groups = {}
+    for item in items:
+        title = re.sub(r"[^a-z0-9 ]", " ", item.get("title","").lower().rsplit(" - ",1)[0])
+        key = " ".join(title.split())
+        domain = item.get("Publisher Domain","")
+        if key and domain and item.get("Published UTC"):
+            groups.setdefault(key,set()).add(domain)
+    result=[]
+    for item in items:
+        row=dict(item)
+        key=" ".join(re.sub(r"[^a-z0-9 ]"," ",row.get("title","").lower().rsplit(" - ",1)[0]).split())
+        count=len(groups.get(key,set()))
+        row["Matching headline publishers"]=count
+        row["Corroboration"]="Multiple publisher domains; content not independently verified" if count>=2 else "Not independently corroborated"
+        result.append(row)
+    return result

@@ -1,0 +1,20 @@
+{
+  "release": "V4 Recovery 2026-12-17",
+  "sha256": {
+    "universe500.py": "86242de6f265f42339aad504d0cb90f0f7dab35956e12de5b6e86fb27b5dcb4e",
+    "mp_v4_quality.py": "7519e47d29dfc57f6c3a2c9d88079096f26a3c518e91f025a0830f338ada971c",
+    "kite_live.py": "b149bd3aa88fea44a1ad1b31f82c8fcf52fb72ed1792a31aa95627ae4b7fea9a",
+    "app.py": "769629c7918fa6d76a3851e6f581fcccc6a0215c1837c8421cd632703e363bfa",
+    "verify_release.py": "d2064f4667384a526927f569f2a9a577f459121521037cec7012e0459a1d99fd",
+    "mp_v4_health.py": "29843ba91129cc3bb57ca7d4b81dca0504267eaf6bbcce100ee614c3acbf53a9",
+    "token_store.py": "511fc1d898d120e2de754d42e1708bcc2b6cdb1dd52e9c3571730244dc1237ca",
+    "quality.py": "7519e47d29dfc57f6c3a2c9d88079096f26a3c518e91f025a0830f338ada971c",
+    "mp_v4_evidence.py": "e8db1e802f41348bd653f6e9ef2eb73eca04c3ca5ac2be31bcaa81b604487e95",
+    "run_server.py": "5febda779f35cb783677063614a8f12e5cac967187726e5b31f78e20856c56af",
+    "mp_v4_market.py": "0e49225351796884ad7e06a9113880bb8486e0ee500cae0e55ee524b132582e6",
+    "official_sources.py": "8ecc6d16b9c77c5e3ffc28594f47a76113adcc068160f6bfc827ae1c501c68af",
+    "requirements.txt": "ac5ced8ef821920e56e6cf3ec90edb4cd146074f9895d99adcc8a9295415e76d",
+    "Dockerfile": "1b30ea5088f95fe30cf95fcca10cef4eadac134a6fb9fac60b1e428493fb2ef7",
+    "docker-compose.yml": "673895ad153ca2416cb178c33aff5e14e0be568b5dbe97afa30412c8d16896b9"
+  }
+}

@@ -1,0 +1,2 @@
+# Strict research prices and automatic REST health
+All get_history calls now use Kite historical candles. Load instrument master and authenticate first. Unsupported index symbols, intervals or periods return unavailable; no Yahoo price fallback. Fundamental data remains Yahoo Finance; actual provider update timestamp is not supplied. News metadata and matching headlines across publisher domains are not full article verification. REST health checks run every 60 seconds while dashboard refreshes, not when server sleeps. No live network/browser test performed.

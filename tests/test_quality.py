@@ -1,6 +1,6 @@
 import unittest
 import pandas as pd
-from quality import tick_ages, news_metadata
+from mp_v4_quality import tick_ages, news_metadata
 class QualityTests(unittest.TestCase):
     def test_stale_tick(self):
         now=pd.Timestamp("2026-12-16 10:00:00",tz="Asia/Kolkata")

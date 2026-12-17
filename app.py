@@ -26,7 +26,14 @@ from kite_live import (
     LiveTickerManager, build_login_url, exchange_request_token, load_equity_instruments,
     MAX_INSTRUMENTS_PER_SOCKET, MAX_TOTAL_INSTRUMENTS, fetch_historical_candles,
 )
-from quality import utc_now, news_metadata, tick_ages
+try:
+    from mp_v4_quality import utc_now, news_metadata, tick_ages, corroboration
+    from mp_v4_market import resolve_instrument, read_aliases
+    from mp_v4_health import Monitor, read_status
+    from mp_v4_evidence import provider_dates, filing_rows, check_article
+except ImportError:
+    st.error("MarketPilot release files are missing or mixed. Replace ALL Python files from the same ZIP (including mp_v4_* modules), then reboot Streamlit.")
+    st.stop()
 from universe500 import map_members, read_members
 from official_sources import bse_members, parse_calendar, official_download, session_state, nse_holidays, library_session, cached_bse_members
 from token_store import save_kite_session, load_kite_session, clear_kite_session
@@ -236,11 +243,47 @@ def _remove_incomplete_candles(frame: pd.DataFrame, interval: str) -> pd.DataFra
     return out
 
 
-@st.cache_data(ttl=180, show_spinner=False)
+@st.cache_data(ttl=180, max_entries=2000, show_spinner=False)
+def _cached_kite_history(api_key: str, access_token: str, instrument_token: int, days: int, interval: str):
+    """Cache Kite historical candles to reduce repeated API calls and rate pressure."""
+    return fetch_historical_candles(api_key, access_token, int(instrument_token), days=int(days), interval=interval)
+
+
+
+
+@st.cache_data(ttl=1800, max_entries=4, show_spinner=False)
+def _cached_instrument_master(api_key, access):
+    return load_equity_instruments(api_key, access, ("NSE", "BSE"))
+
 def get_history(ticker: str, period: str, interval: str):
-    df = yf.Ticker(ticker).history(
-        period=period, interval=interval, auto_adjust=False, actions=False
-    )
+    api_key = get_secret("KITE_API_KEY")
+    access = st.session_state.get("kite_access_token", "")
+    master = st.session_state.get("kite_instruments", pd.DataFrame())
+    if not api_key or not access:
+        return pd.DataFrame()
+    if master.empty:
+        try:
+            master = _cached_instrument_master(api_key, access)
+            st.session_state.kite_instruments = master
+        except Exception as exc:
+            st.session_state.setdefault("mp_mapping_issues", {})[ticker] = "MASTER: " + type(exc).__name__
+            return pd.DataFrame()
+
+    overrides = read_aliases(APP_DIR / "data" / "instrument_aliases.json")
+    token, reason = resolve_instrument(master, ticker, overrides)
+    if token is None:
+        st.session_state.setdefault("mp_mapping_issues", {})[ticker] = reason
+        return pd.DataFrame()
+    st.session_state.setdefault("mp_mapping_issues", {}).pop(ticker, None)
+    intervals = {"1m":"minute","5m":"5minute","15m":"15minute","30m":"30minute","1h":"60minute","1d":"day"}
+    days = {"1d":1,"5d":5,"1mo":31,"3mo":93,"6mo":183,"1y":365,"2y":730,"5y":1825}
+    if interval not in intervals or period not in days:
+        return pd.DataFrame()
+    try:
+        df = _cached_kite_history(api_key, access, token, days[period], intervals[interval])
+    except Exception as exc:
+        st.session_state.setdefault("mp_mapping_issues", {})[ticker] = "HISTORY: " + type(exc).__name__
+        return pd.DataFrame()
     if df is None or df.empty:
         return pd.DataFrame()
     df = df.copy()
@@ -264,7 +307,7 @@ def get_history(ticker: str, period: str, interval: str):
 
 
 def market_data_health(df: pd.DataFrame, interval: str) -> dict:
-    """Quality/freshness diagnostics. Yahoo is always labelled unverified, never exchange-live."""
+    """Quality/freshness diagnostics for Zerodha historical data; never label it live."""
     if df is None or df.empty:
         return {
             'status': 'UNAVAILABLE', 'last_bar': None, 'age_text': 'N/A',
@@ -298,8 +341,8 @@ def market_data_health(df: pd.DataFrame, interval: str) -> dict:
     if stale:
         status = 'STALE – DO NOT RELY'
     else:
-        status = 'DELAYED / UNVERIFIED'
-    warnings.append('Yahoo Finance is not a guaranteed exchange-authorised real-time feed; timestamps indicate the latest returned candle, not a live quote guarantee.')
+        status = 'ZERODHA HISTORICAL'
+    warnings.append('Zerodha historical candles are not a live WebSocket quote.')
     return {
         'status': status, 'last_bar': (last_bar.strftime('%d-%b-%Y %H:%M IST') if interval.endswith('m') else last_bar.strftime('%d-%b-%Y') + ' (Daily)'),
         'age_text': age_text, 'warnings': warnings, 'rows': int(len(df)),
@@ -350,7 +393,7 @@ def get_fundamental_profile(ticker: str):
             "earningsGrowth", "debtToEquity", "currentRatio", "dividendYield",
             "freeCashflow", "totalRevenue", "totalDebt", "totalCash", "bookValue",
         ]
-        return {k: info.get(k) for k in fields if info.get(k) is not None}
+        return {**{k: info.get(k) for k in fields if info.get(k) is not None}, "Retrieved UTC": utc_now(), "mostRecentQuarter": info.get("mostRecentQuarter"), "lastFiscalYearEnd": info.get("lastFiscalYearEnd")}
     except Exception:
         return {}
 
@@ -801,7 +844,7 @@ def get_financial_statement_snapshot(ticker: str):
             "Current Assets": current_assets, "Current Liabilities": current_liabilities,
             "Cash": cash, "Free Cash Flow": free_cash_flow, "Interest Expense": interest_expense,
             "Statement Revenue Growth": revenue_growth_stmt, "Statement Profit Growth": profit_growth_stmt,
-            "Statement Period": period, "Statement Basis": "Quarterly" if is_quarterly else "Annual / latest available",
+            "Retrieved UTC": utc_now(), "Statement Period": period, "Statement Basis": "Quarterly" if is_quarterly else "Annual / latest available",
             "ROCE Estimate": (operating_income / (total_debt + equity - (cash or 0))) if all(safe_number(x) is not None for x in (operating_income, total_debt, equity)) and (total_debt + equity - (cash or 0)) > 0 else None,
             "Interest Coverage Estimate": (operating_income / abs(interest_expense)) if safe_number(operating_income) is not None and safe_number(interest_expense) not in (None, 0) else None,
             "Current Ratio Statement": (current_assets / current_liabilities) if safe_number(current_assets) is not None and safe_number(current_liabilities) not in (None, 0) else None,
@@ -887,7 +930,7 @@ def fundamental_assessment_v3(ticker: str):
         notes.append("Statement provider issue: " + str(stmt["_error"])[:180])
     return {"Available": score is not None, "Score": score, "Coverage": coverage, "Rating": rating,
             "Metrics": metrics, "Profile": info, "Statements": stmt, "Notes": notes, "Financial Sector": is_financial,
-            "Data Source": "Yahoo Finance / yfinance (external research)", "Retrieved UTC": utc_now(), "Statement Period": stmt.get("Statement Period"), "Provider Updated Time": None}
+            "Data Source": "Yahoo Finance / yfinance (external research)", "Retrieved UTC": info.get("Retrieved UTC"), "Statement Period": stmt.get("Statement Period"), "Provider Updated Time": None, "Provider Most Recent Quarter": info.get("mostRecentQuarter"), "Provenance": provider_dates(info, stmt)}
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -914,7 +957,7 @@ def fetch_comprehensive_news(symbol: str, company_name: str = "", limit: int = 2
                 desc = item.findtext("description") or ""
                 snippet = re.sub(r"<[^>]+>", " ", desc)
                 snippet = re.sub(r"\s+", " ", snippet).strip()
-                key = re.sub(r"[^a-z0-9]", "", title.lower())
+                key = re.sub(r"[^a-z0-9]", "", title.lower()) + "|" + source.lower()
                 if title and key not in seen:
                     seen.add(key)
                     collected.append({"title": title, "link": link, "published": published,
@@ -928,7 +971,7 @@ def fetch_comprehensive_news(symbol: str, company_name: str = "", limit: int = 2
         except Exception:
             return 0
     collected.sort(key=pub_key, reverse=True)
-    return collected[:limit]
+    return corroboration(collected)[:limit]
 
 
 def rule_news_assessment(items):
@@ -979,7 +1022,6 @@ def gemini_news_assessment(symbol: str, company_name: str, items: list):
         return fallback
 
 
-@st.cache_data(ttl=21600, show_spinner=False)
 def sector_assessment_for_stock(ticker: str, sector: str, exchange: str):
     index_ticker = "^NSEI" if exchange == "NSE" else "^BSESN"
     sector_key = str(sector or "").lower()
@@ -1341,7 +1383,7 @@ def render_result(result, prefix):
     if status.startswith("STALE"):
         st.error(f"Market data: {status} · Last candle: {result.get('Last Candle')} ({result.get('Data Age')}). Do not rely on this analysis until fresh data is available.")
     else:
-        st.warning(f"Market data: {status} · Last candle: {result.get('Last Candle')} ({result.get('Data Age')}). Yahoo data is not guaranteed real-time exchange data.")
+        st.warning(f"Market data: {status} · Last candle: {result.get('Last Candle')} ({result.get('Data Age')}). Historical candles are not live quotes.")
     st.markdown("**Score / indicator checks**")
     st.write(" · ".join(f"**{k}:** {v}" for k, v in result["Breakdown"].items()))
     render_chart(result, prefix)
@@ -1351,6 +1393,10 @@ def render_result(result, prefix):
 def get_kite_live_manager():
     return LiveTickerManager()
 
+
+@st.cache_resource
+def _background_monitor(api_key):
+    return Monitor(api_key).start()
 
 def _kite_credentials():
     return get_secret("KITE_API_KEY"), get_secret("KITE_API_SECRET")
@@ -1448,10 +1494,10 @@ except Exception as exc:
     if symbols:
         universe_note += " Using limited fallback Nifty 50 list."
 st.sidebar.caption(universe_note)
-st.sidebar.caption("Strict scanner uses Zerodha only. Yahoo is a separate research provider.")
+st.sidebar.caption("Market prices and candles use Zerodha only. Yahoo fundamentals remain external research.")
 st.sidebar.info("Order APIs are not connected. MarketPilot is analysis-only.")
 with st.sidebar.expander("Market data status & EOD validation"):
-    st.caption("Yahoo Finance candles are checked for missing/invalid OHLC values, duplicate timestamps and incomplete current candles.")
+    st.caption("Zerodha historical candles are checked for missing/invalid OHLC values, duplicate timestamps and incomplete current candles.")
     status_interval = "15m" if mode == "Intraday" else "1d"
     status_period = "1mo" if mode == "Intraday" else "1mo"
     try:
@@ -1482,6 +1528,9 @@ with st.sidebar.expander("Market data status & EOD validation"):
                 st.caption("Selected symbol not present in this uploaded file.")
 with st.sidebar.expander("🔴 Zerodha Live Data – Connect", expanded=True):
     kite_api_key, kite_api_secret = _kite_credentials()
+    encryption_key = get_secret("KITE_TOKEN_ENCRYPTION_KEY")
+    if encryption_key:
+        os.environ["KITE_TOKEN_ENCRYPTION_KEY"] = encryption_key
     if not kite_api_key or not kite_api_secret:
         st.warning("પહેલાં .env ફાઇલમાં KITE_API_KEY અને KITE_API_SECRET ઉમેરો. API Secret એપમાં જ રાખો.")
     else:
@@ -1511,6 +1560,9 @@ with st.sidebar.expander("🔴 Zerodha Live Data – Connect", expanded=True):
                 access = session_data["access_token"]
                 user_name = session_data.get("user_name", "Zerodha User")
                 save_kite_session(access, user_name, kite_api_key)
+                get_kite_live_manager().stop()
+                for state_key in ("kite_instruments", "kite_subscribed_instruments", "kite_auto_rank_cache", "kite_hist_bootstrap", "scan_results", "scanner_signatures"):
+                    st.session_state.pop(state_key, None)
                 st.session_state.kite_access_token = access
                 st.session_state.kite_user_name = user_name
                 st.session_state.kite_token_saved_at = datetime.now().astimezone().isoformat(timespec="minutes")
@@ -1521,7 +1573,14 @@ with st.sidebar.expander("🔴 Zerodha Live Data – Connect", expanded=True):
                 st.error(f"Authentication failed: {auth_exc}")
 
     access_token = st.session_state.get("kite_access_token", "")
+    if kite_api_key and get_secret("MARKETPILOT_HEALTH_MODE", "thread") != "worker":
+        _background_monitor(kite_api_key)
     if access_token:
+        if st.session_state.get("kite_instruments", pd.DataFrame()).empty:
+            try:
+                st.session_state.kite_instruments = _cached_instrument_master(kite_api_key, access_token)
+            except Exception as exc:
+                st.caption("Automatic instrument master unavailable: " + type(exc).__name__)
         st.success(f"Access Token ઉપલબ્ધ: {st.session_state.get('kite_user_name', 'Zerodha User')}")
         saved_at = st.session_state.get("kite_token_saved_at") or stored_session.get("saved_at", "")
         if saved_at:
@@ -1541,7 +1600,8 @@ with st.sidebar.expander("🔴 Zerodha Live Data – Connect", expanded=True):
         if st.button("3. Load NSE + BSE Equity Instruments", key="kite_load_instruments", use_container_width=True):
             with st.spinner("Downloading Zerodha instrument master…"):
                 try:
-                    instruments = load_equity_instruments(kite_api_key, access_token, ("NSE", "BSE"))
+                    _cached_instrument_master.clear()
+                    instruments = _cached_instrument_master(kite_api_key, access_token)
                     st.session_state.kite_instruments = instruments
                     st.success(f"{len(instruments):,} equity instruments loaded.")
                 except Exception as instrument_exc:
@@ -1600,7 +1660,7 @@ with st.sidebar.expander("🔴 Zerodha Live Data – Connect", expanded=True):
 auto_telegram = st.sidebar.checkbox("Send Telegram alert for BUY SETUP results", value=False)
 data_provider = st.sidebar.selectbox(
     "Scanner Data Provider",
-    ["Zerodha Live (Strict)", "Yahoo Finance (Delayed / Unverified)"],
+    ["Zerodha Live (Strict)"],
     index=0,
     help="Zerodha Strictમાં token/WebSocket/fresh tick ન હોય તો scan અટકશે. Yahoo fallback નહીં થાય."
 )
@@ -1608,7 +1668,7 @@ scanner_auto_refresh = st.sidebar.checkbox("Scanner Auto Refresh", value=True)
 scanner_refresh_seconds = st.sidebar.selectbox("Scanner Refresh Interval", [3, 5, 10], index=1,
                                                 format_func=lambda x: f"{x} seconds")
 scanner_batch_size = st.sidebar.selectbox("Symbols per refresh batch", [20, 40, 60, 100], index=1)
-st.sidebar.caption("Zerodha Strict modeમાં Yahoo fallback સંપૂર્ણ બંધ છે. Yahoo data માટે Yahoo mode સ્પષ્ટ રીતે પસંદ કરો.")
+st.sidebar.caption("Zerodha Strict modeમાં Yahoo fallback સંપૂર્ણ બંધ છે. Research price history also uses Zerodha; missing mappings are unavailable.")
 
 # ----------------------------- APP HEADER ------------------------
 st.markdown("""
@@ -1632,7 +1692,6 @@ tab_live, tab_scan, tab_single, tab_v3, tab_master, tab_sector, tab_risk, tab_ba
 ])
 
 # ----------------------------- LIVE DASHBOARD ---------------------
-@st.cache_data(ttl=21600, show_spinner=False)
 def _live_daily_history(ticker: str):
     return get_history(ticker, "1y", "1d")
 
@@ -1695,10 +1754,11 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
     cursor = int(st.session_state["kite_auto_rank_cursor"]) % len(eligible)
     batch = eligible.iloc[[(cursor + i) % len(eligible) for i in range(batch_size)]]
     st.session_state["kite_auto_rank_cursor"] = (cursor + batch_size) % len(eligible)
+    batch_ticks = manager.snapshot()[2]
     for _, item in batch.iterrows():
         token = int(item["instrument_token"])
         try:
-            if not fresh_tick(manager.snapshot()[2].get(token, {})):
+            if not fresh_tick(batch_ticks.get(token, {})):
                 cache[token] = {"Token":token,"Exchange":str(item["exchange"]),"Symbol":str(item["tradingsymbol"]),"Status":"STALE / NO LIVE TICK", "Action":"DATA INCOMPLETE"}
                 continue
             live_candles = manager.candle_snapshot(token, include_current=True)
@@ -1716,13 +1776,14 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
             if candles is None or len(candles) < 60:
                 old = cache.get(token, {})
                 cache[token] = {**old, "Token": token, "Exchange": str(item["exchange"]),
-                    "Symbol": str(item["tradingsymbol"]), "Common Score /100": None,
+                    "Symbol": str(item["tradingsymbol"]), "Common Score /100": None, "Technical Score /10": None,
                     "Coverage %": 0, "Action": "WAITING FOR HISTORICAL DATA",
                     "Status": (historical.get("_error") if isinstance(historical, dict) else "Historical/live candle warm-up pending")}
                 continue
             last_stamp = str(candles.index[-1])
             old = cache.get(token, {})
-            if old.get("Last Candle") == last_stamp and old.get("Technical Score /10") is not None:
+            candle_signature = (last_stamp, *[float(candles.iloc[-1][c]) for c in ("Open","High","Low","Close","Volume")])
+            if old.get("Candle Signature") == candle_signature and old.get("Technical Score /10") is not None:
                 continue
             symbol, ex = str(item["tradingsymbol"]), str(item["exchange"])
             ticker = symbol + (".NS" if ex == "NSE" else ".BO")
@@ -1745,13 +1806,13 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
                 "Technical Score /10": technical.get("Score"), "Common Score /100": common.get("Score"),
                 "Coverage %": common.get("Coverage"), "Action": common.get("Action"),
                 "Price": technical.get("Price"), "RSI": technical.get("RSI"), "ADX": technical.get("ADX"),
-                "Signal": technical.get("Signal"), "Last Candle": last_stamp,
+                "Signal": technical.get("Signal"), "Last Candle": last_stamp, "Candle Signature": candle_signature,
                 "Fundamental": fund, "News": news, "Sector": sector,
                 "Status": "TECHNICAL LIVE; ENRICHMENT QUEUED"}
         except Exception as exc:
             cache[token] = {**cache.get(token, {}), "Token": token,
                 "Exchange": str(item.get("exchange", "")), "Symbol": str(item.get("tradingsymbol", "")),
-                "Action": "ERROR", "Status": f"{type(exc).__name__}: {exc}"[:160]}
+                "Action": "ERROR", "Common Score /100": None, "Technical Score /10": None, "Status": f"{type(exc).__name__}: {exc}"[:160]}
 
     # Slowly enrich two technically eligible names per refresh; cached functions enforce TTLs.
     now_utc = datetime.now().astimezone()
@@ -1821,7 +1882,9 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
         ).reset_index(drop=True)
         if "Rank" in frame.columns:
             frame = frame.drop(columns=["Rank"])
-        frame.insert(0, "Rank", np.arange(1, len(frame) + 1))
+        valid = frame["Common Score /100"].notna() & frame["Technical Score /10"].notna()
+        frame.insert(0, "Rank", pd.Series(pd.NA, index=frame.index, dtype="Int64"))
+        frame.loc[valid, "Rank"] = range(1, int(valid.sum())+1)
     return frame
 
 
@@ -1838,18 +1901,22 @@ def _render_live_dashboard():
     h1.metric("Feed health", "LIVE" if fresh_count else "NO FRESH TICKS")
     h2.metric("Stale / invalid ticks", len(live_ticks)-fresh_count)
     h3.metric("No tick", len(set(live_tokens)-set(live_ticks)))
-    with st.expander("API health · manual verification"):
-        if st.button("Check Zerodha REST API", key="health_rest"):
-            started = time.monotonic()
-            try:
-                from kiteconnect import KiteConnect
-                client = KiteConnect(api_key=kite_api_key, timeout=10)
-                client.set_access_token(st.session_state.get("kite_access_token",""))
-                client.profile()
-                st.success(f"REST authentication OK · {(time.monotonic()-started)*1000:.0f} ms")
-            except Exception as exc:
-                st.error("REST check failed: " + type(exc).__name__)
-        st.caption("WebSocket status is not proof of REST or live feed health.")
+    with st.expander("API health · background monitor", expanded=True):
+        mode_health = get_secret("MARKETPILOT_HEALTH_MODE", "thread")
+        if mode_health != "worker" and kite_api_key:
+            monitor = _background_monitor(kite_api_key)
+            if st.button("Check now", key="health_rest"):
+                monitor.check_now()
+        report = read_status()
+        h1,h2,h3 = st.columns(3)
+        h1.metric("REST API", report.get("status", "WAITING"))
+        h2.metric("Response", str(report.get("latency_ms", "—")) + " ms")
+        h3.metric("Report age", str(report.get("report_age_s", "—")) + " s")
+        st.caption("Last check UTC: " + str(report.get("checked", "Not checked")))
+        st.caption("Independent of browser refresh. Cloud hibernation stops in-app threads; VPS worker runs while its host is on.")
+        issues = st.session_state.get("mp_mapping_issues", {})
+        if issues:
+            st.dataframe(pd.DataFrame([{"Instrument":k,"Issue":v} for k,v in issues.items()]),hide_index=True)
     st.info(live_message or "Zerodha connection not started. Use the sidebar connection panel.")
     live_instruments = st.session_state.get("kite_instruments", pd.DataFrame())
     live_frame = _format_kite_ticks(live_ticks, live_instruments)
@@ -1866,7 +1933,18 @@ def _render_live_dashboard():
         st.caption("Historical 1-minute candles દ્વારા warm-up થાય છે; દરેક 5-સેકન્ડ refreshમાં વધુમાં વધુ 2 નવા શેરનું historical bootstrap અને 2 શેરનું Fundamental/News/Sector enrichment થાય છે. Technical ranking 60 શેરના batchesમાં અપડેટ થાય છે. બધા external research components TTL cacheમાં રહે છે; ગેરહાજર ડેટા માટે ખોટા પોઇન્ટ ઉમેરાતા નથી અને Coverage Gate લાગુ રહે છે.")
         auto_rank = _update_live_ranking(manager, live_instruments, live_tokens, live_status)
         if not auto_rank.empty and "Token" in auto_rank:
-            auto_rank = auto_rank.loc[auto_rank["Token"].map(lambda t: fresh_tick(live_ticks.get(t, {})))]
+            auto_rank = auto_rank.loc[auto_rank["Token"].map(lambda t: fresh_tick(live_ticks.get(t, {})))].copy()
+            if "Last Candle" in auto_rank:
+                def rank_candle_fresh(value):
+                    try:
+                        return 0 <= (pd.Timestamp(_india_now()) - _to_india_timestamp(value)).total_seconds() <= 60
+                    except Exception:
+                        return False
+                auto_rank = auto_rank.loc[auto_rank["Last Candle"].map(rank_candle_fresh)]
+            if "Rank" in auto_rank:
+                auto_rank["Rank"] = pd.Series(pd.NA, index=auto_rank.index, dtype="Int64")
+                valid = auto_rank["Common Score /100"].notna() if "Common Score /100" in auto_rank else pd.Series(False,index=auto_rank.index)
+                auto_rank.loc[valid, "Rank"] = range(1,int(valid.sum())+1)
         if not auto_rank.empty:
             st.metric("Ranked / cached subscribed symbols", f"{len(auto_rank):,}")
             rank_cols = [c for c in ["Rank", "Exchange", "Symbol", "Price", "Technical Score /10", "Common Score /100", "Coverage %", "Action", "RSI", "ADX", "Signal", "Last Candle", "Status"] if c in auto_rank.columns]
@@ -1941,13 +2019,7 @@ with tab_live:
     except AttributeError:
         _render_live_dashboard()
         st.caption("Auto-refresh માટે Streamlitનું નવું version જરૂરી છે; જરૂર પડે તો page refresh કરો.")
-    st.caption("FULL mode provides exchange timestamps. Only mapped NSE 500 / BSE 500 constituents are subscribed.")
-
-
-@st.cache_data(ttl=3600, show_spinner=False)
-def _cached_kite_history(api_key: str, access_token: str, instrument_token: int, days: int, interval: str):
-    """Cache Kite historical candles to reduce repeated API calls and rate pressure."""
-    return fetch_historical_candles(api_key, access_token, int(instrument_token), days=int(days), interval=interval)
+    st.caption("FULL mode provides exchange timestamps. Only mapped NSE 500 / BSE 500 constituents are subscribed. Release: V4 Recovery 2026-12-17.")
 
 
 
@@ -2528,7 +2600,7 @@ with tab_v3:
             fm2.metric("Fundamental coverage", f"{fund['Coverage']}%")
             fm3.metric("Assessment", fund["Rating"])
             metric_rows = []
-            st.caption(f"Fundamental source: {fund.get('Data Source', 'External research')} | Retrieved UTC: {fund.get('Retrieved UTC', 'Unavailable')} | Coverage: {fund.get('Coverage', 0)}% | Provider update time: not supplied")
+            st.caption(f"Fundamental source: {fund.get('Data Source', 'External research')} | Profile retrieved UTC: {fund.get('Retrieved UTC', 'Unavailable')} | Coverage: {fund.get('Coverage', 0)}% | Provider update time: NOT DISCLOSED")
             for key, value in fund.get("Metrics", {}).items():
                 if value is None or pd.isna(value):
                     shown = "Not available"
@@ -2540,7 +2612,11 @@ with tab_v3:
                     shown = f"{float(value):,.2f}"
                 metric_rows.append({"Metric": key, "Value": shown})
             st.dataframe(pd.DataFrame(metric_rows), use_container_width=True, hide_index=True)
-            st.caption(f"Financial statements source: Yahoo Finance · latest statement period: {fund.get('Statements', {}).get('Statement Period', 'N/A')} · retrieved {datetime.now(MARKET_TZ).strftime('%d-%b-%Y %H:%M IST')}. Filing validation required.")
+            st.json(fund.get("Provenance", {}), expanded=False)
+            filings = filing_rows(APP_DIR / "data" / "filing_register.csv", str(tech.get("Ticker", "")))
+            if filings:
+                st.dataframe(pd.DataFrame(filings), hide_index=True)
+            st.caption("Official filing publication time is not the Yahoo provider update time. User supplied filings remain evidence for human review.")
             for note in fund.get("Notes", []): st.write("- " + note)
         else:
             st.error("Fundamental data unavailable. Integrated BUY candidate will be blocked by data coverage rule.")
@@ -2564,8 +2640,14 @@ with tab_v3:
             with st.expander("AI classification of each retrieved headline"):
                 st.dataframe(pd.DataFrame(na["Headline Analysis"]), use_container_width=True, hide_index=True)
         if news_items:
-            news_df = pd.DataFrame([{ "Published": x.get("published"), "Source": x.get("source"), "Headline": x.get("title"), "Link": x.get("link") } for x in news_items])
+            news_df = pd.DataFrame([{ "Published UTC": x.get("Published UTC"), "Source": x.get("source"), "Publisher": x.get("Publisher Domain"), "Source Status": x.get("Source Status"), "Corroboration": x.get("Corroboration"), "Headline": x.get("title"), "Link": x.get("link") } for x in news_items])
             st.dataframe(news_df, use_container_width=True, hide_index=True, column_config={"Link": st.column_config.LinkColumn("Article link")})
+            with st.expander("Original article metadata verification"):
+                choice = st.selectbox("Headline to verify", range(len(news_items)), format_func=lambda n: news_items[n].get("title",""), key="mp_article_choice")
+                direct_url = st.text_input("Direct HTTPS publisher article URL", key="mp_article_url")
+                if st.button("Check original article", key="mp_article_check"):
+                    st.json(check_article(direct_url, news_items[choice].get("title",""), news_items[choice].get("Publisher Domain",""), news_items[choice].get("Published UTC")))
+                st.caption("Direct supported publisher URLs only; checks title and published metadata, not the factual truth of the article. Google News redirects are not resolved.")
             st.download_button("Download retrieved news CSV", news_df.to_csv(index=False).encode("utf-8"), file_name=f"{v3_symbol}_news.csv", mime="text/csv")
         else:
             st.info("No headlines were retrieved. News score is unavailable; review official company announcements manually.")
@@ -2709,9 +2791,9 @@ with tab_master:
                 valid_rank = pd.to_numeric(master_df["Common Score /100"], errors="coerce").notna()
                 # Rank contains both integers and a display placeholder; use object dtype
                 # before assignment to avoid pandas LossySetitemError on nullable/integer columns.
-                master_df["Rank"] = pd.Series([None] * len(master_df), index=master_df.index, dtype="object")
+                master_df["Rank"] = pd.Series(pd.NA, index=master_df.index, dtype="Int64")
                 master_df.loc[valid_rank, "Rank"] = list(range(1, int(valid_rank.sum()) + 1))
-                master_df.loc[~valid_rank, "Rank"] = "—"
+                master_df.loc[~valid_rank, "Rank"] = pd.NA
             st.session_state.v4_master_df = master_df
             st.session_state.v4_master_detail = detail
         master_df = st.session_state.get("v4_master_df", pd.DataFrame())
@@ -2798,7 +2880,7 @@ with tab_risk:
 # ----------------------------- BACKTEST ---------------------------
 with tab_backtest:
     st.subheader("Historical strategy backtest")
-    st.warning("Backtest uses daily Yahoo Finance OHLCV, enters at next session open, assumes stop is hit first if target and stop occur in the same candle, and excludes brokerage/taxes/slippage. Past performance does not predict future results.")
+    st.warning("Backtest uses daily Zerodha historical OHLCV, enters at next session open, assumes stop is hit first if target and stop occur in the same candle, and excludes brokerage/taxes/slippage. Past performance does not predict future results.")
     bt_symbol = st.text_input("Stock symbol for backtest (without suffix)", "RELIANCE", key="bt_symbol").strip().upper()
     bt_period = st.selectbox("History period", ["6mo", "1y", "2y", "5y"], index=1)
     if st.button("Run backtest", type="primary"):
@@ -2873,9 +2955,9 @@ with tab_guide:
 - **Official filing links:** NSE corporate announcements/results and BSE announcements are provided for human verification; no undocumented exchange endpoints are scraped.
 
 **Market data source: important distinction**
-- Current free primary connector is Yahoo Finance via `yfinance`; no Zerodha/Upstox/Dhan API credentials are required. Data may be delayed, incomplete, rate-limited or unavailable. It is NOT guaranteed exchange-live data.
+- Market prices and candles require authenticated Zerodha Kite Connect. Fundamentals are separate Yahoo Finance research.
 - Data validation checks required OHLCV fields, invalid OHLC relationships, duplicate timestamps, chronological ordering and candle freshness. The currently-forming 15-minute candle is excluded; the current daily candle is excluded before the normal 15:30 IST cash-market close.
-- The dashboard labels Yahoo data as `DELAYED / UNVERIFIED` and flags stale feeds. The last returned candle timestamp and age are shown. A status label does not certify exchange latency or accuracy.
+- The dashboard labels historical candles separately and flags stale feeds. The last returned candle timestamp and age are shown. A status label does not certify exchange latency or accuracy.
 - Optional NSE Bhavcopy CSV upload supports common UDiFF and legacy column layouts for end-of-day reference/cross-check only. It is not an automatic real-time feed and is not silently substituted into intraday analysis.
 - For broker-authenticated real-time data, a broker API/subscription may be required: **Zerodha Kite Connect**, **Upstox Market Data Feed V3** or **DhanHQ**. This version does not connect to any broker API. Confirm current plan, exchange segment permissions, market-data terms, rate limits and charges directly with the provider before any future implementation.
 - For direct exchange-grade feeds, NSE Data & Analytics offers paid real-time products (Level 1/2/3/tick-by-tick) and delayed snapshot products. This is a commercial data-vendor route, not a free public API.
@@ -2890,7 +2972,7 @@ with tab_guide:
 
 **Calculation and data limitations**
 - Yahoo Finance company fundamentals can be missing, stale or inconsistently reported. Check annual reports, exchange filings and audited financial statements before relying on them.
-- Yahoo Finance may provide delayed or irregular intraday candles. Do not treat `DELAYED / UNVERIFIED` as a live-data confirmation; stale status should stop use of that analysis until refreshed.
+- Historical OHLCV is not a live quote; stale status should stop use of that analysis until refreshed.
 - Daily VWAP is a typical-price/volume proxy; intraday VWAP is session-reset.
 - Sector strength is computed from the sampled universe; if only 40 stocks are selected, the result may not represent the full sector.
 - Backtest excludes brokerage, STT, GST, exchange charges, slippage and market impact. Historical results do not predict future returns.
@@ -2920,7 +3002,7 @@ with tab_guide:
     st.markdown("### Verify installation")
     st.code("python -m pip show streamlit yfinance\npython -c \"import streamlit, yfinance, pandas; print('Dependencies OK')\"\nstreamlit run app.py", language="bash")
     st.markdown("### Run")
-    st.write("Browserમાં Streamlit URL (સામાન્ય રીતે `http://localhost:8501`) ખૂલશે. `.env` ફાઇલમાં Gemini અને Telegram credentials optional છે; શેર વિશ્લેષણ માટે Yahoo Finance connectorને API key જરૂરી નથી.")
+    st.write("Browserમાં Streamlit URL (સામાન્ય રીતે `http://localhost:8501`) ખૂલશે. `.env` ફાઇલમાં Gemini અને Telegram credentials optional છે; Market history requires Zerodha authentication.")
 
 st.divider()
 st.caption(f"MarketPilot V4 · NSE + BSE · Generated {datetime.now().strftime('%d %b %Y %H:%M')} · No broker execution")
