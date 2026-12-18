@@ -5,8 +5,6 @@ services:
     restart: unless-stopped
     env_file:
       - .env
-    environment:
-      MARKETPILOT_HEALTH_MODE: worker
     ports:
       - "127.0.0.1:8501:8501"
     volumes:
@@ -19,16 +17,6 @@ services:
       timeout: 5s
       start_period: 90s
       retries: 3
-  health-monitor:
-    build: .
-    command: ["python", "mp_v4_health.py"]
-    restart: unless-stopped
-    env_file:
-      - .env
-    volumes:
-      - marketpilot_data:/app/data
-    init: true
-    healthcheck:
-      disable: true
+
 volumes:
   marketpilot_data:

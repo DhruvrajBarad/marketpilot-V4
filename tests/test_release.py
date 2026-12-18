@@ -11,7 +11,6 @@ import pandas as pd
 from mp_v4_quality import corroboration, utc_now, news_metadata, tick_ages
 from mp_v4_market import resolve_instrument
 from mp_v4_evidence import provider_dates, compare_article_metadata, valid_source_url, filing_rows
-from mp_v4_health import read_status, write_status, probe
 from kite_live import normalize_sdk_timestamp, fetch_historical_candles, LiveTickerManager
 
 class ReleaseTests(unittest.TestCase):
@@ -78,17 +77,6 @@ class ReleaseTests(unittest.TestCase):
             p.write_text("ticker,period,published_at,source_url\nABC.NS,2025-01-01,2025-01-02T10:00:00+05:30,https://www.nseindia.com/example\n")
             self.assertIn("NOT INDEPENDENTLY VERIFIED",filing_rows(p,"ABC.NS")[0]["Evidence status"])
             self.assertEqual(filing_rows(p,"XYZ.NS"),[])
-    def test_monitor_health(self):
-        class Mock:
-            def profile(self):return {"secret":"not recorded"}
-        status=probe("a",lambda k:{"access_token":"secret"},lambda a,b:Mock())
-        self.assertEqual(status["status"],"OK")
-        self.assertNotIn("secret",str(status))
-        self.assertEqual(probe("a",lambda k:{})["status"],"LOGIN_REQUIRED")
-        with tempfile.TemporaryDirectory() as tmp:
-            p=Path(tmp)/"health.json";write_status(status,p)
-            self.assertEqual(read_status(p)["status"],"OK")
-            self.assertEqual(read_status(p,datetime.now(timezone.utc)+timedelta(minutes=5))["status"],"MONITOR_STALE")
     def test_rank_nullable(self):
         frame = pd.DataFrame({"Common Score /100":[80,None,65]})
         valid=frame["Common Score /100"].notna()

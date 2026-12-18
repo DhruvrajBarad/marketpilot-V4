@@ -24,5 +24,5 @@ if missing:
 from mp_v4_quality import utc_now, news_metadata, tick_ages, corroboration
 from mp_v4_market import resolve_instrument
 from mp_v4_evidence import provider_dates
-from mp_v4_health import Monitor
+from mp_v4_freshness import evaluate_tick, candle_matches_fresh_trade
 print("Helper imports: OK")

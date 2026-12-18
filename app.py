@@ -29,7 +29,7 @@ from kite_live import (
 try:
     from mp_v4_quality import utc_now, news_metadata, tick_ages, corroboration
     from mp_v4_market import resolve_instrument, read_aliases
-    from mp_v4_health import Monitor, read_status
+    from mp_v4_freshness import FRESH_SECONDS, evaluate_tick, candle_matches_fresh_trade
     from mp_v4_evidence import provider_dates, filing_rows, check_article
 except ImportError:
     st.error("MarketPilot release files are missing or mixed. Replace ALL Python files from the same ZIP (including mp_v4_* modules), then reboot Streamlit.")
@@ -186,8 +186,8 @@ def _nse_holiday_dates():
     except Exception:
         return {}
 
-def market_session(now):
-    url = get_secret("EXCHANGE_CALENDAR_CSV_URL")
+@st.cache_data(ttl=65, max_entries=8, show_spinner=False)
+def _market_session_minute(now, url):
     if url:
         try:
             return session_state(now, _official_calendar(url))
@@ -204,6 +204,10 @@ def market_session(now):
         return state
     except Exception:
         return "UNVERIFIED"
+
+def market_session(now):
+    minute = pd.Timestamp(now).floor("min").to_pydatetime()
+    return _market_session_minute(minute, get_secret("EXCHANGE_CALENDAR_CSV_URL"))
 
 def market_session_open(now):
     status = market_session(now)
@@ -244,11 +248,21 @@ def _remove_incomplete_candles(frame: pd.DataFrame, interval: str) -> pd.DataFra
 
 
 @st.cache_data(ttl=180, max_entries=2000, show_spinner=False)
-def _cached_kite_history(api_key: str, access_token: str, instrument_token: int, days: int, interval: str):
+def _cached_intraday_history(api_key: str, access_token: str, instrument_token: int, days: int, interval: str):
     """Cache Kite historical candles to reduce repeated API calls and rate pressure."""
     return fetch_historical_candles(api_key, access_token, int(instrument_token), days=int(days), interval=interval)
 
 
+
+
+@st.cache_data(ttl=3600, max_entries=1500, show_spinner=False)
+def _cached_daily_history(api_key, access_token, instrument_token, days):
+    return fetch_historical_candles(api_key, access_token, int(instrument_token), days=int(days), interval="day")
+
+def _cached_kite_history(api_key, access_token, instrument_token, days, interval):
+    if interval == "day":
+        return _cached_daily_history(api_key, access_token, instrument_token, days)
+    return _cached_intraday_history(api_key, access_token, instrument_token, days, interval)
 
 
 @st.cache_data(ttl=1800, max_entries=4, show_spinner=False)
@@ -1394,10 +1408,6 @@ def get_kite_live_manager():
     return LiveTickerManager()
 
 
-@st.cache_resource
-def _background_monitor(api_key):
-    return Monitor(api_key).start()
-
 def _kite_credentials():
     return get_secret("KITE_API_KEY"), get_secret("KITE_API_SECRET")
 
@@ -1417,26 +1427,37 @@ def _cached_kite_instrument_lookup(instrument_frame: pd.DataFrame):
     return token_lookup, symbol_lookup
 
 
-def fresh_tick(tick):
-    now = pd.Timestamp(_india_now())
-    if not market_session_open(now):
-        return False
-    try:
-        return float(tick.get("last_price", 0)) > 0 and all(-5 <= (now - _to_india_timestamp(tick[k])).total_seconds() <= 60 for k in ("received_at", "exchange_timestamp", "last_trade_time"))
-    except Exception:
-        return False
+def fresh_tick(tick, now=None, market_open=None):
+    now = now if now is not None else _india_now()
+    market_open = market_session_open(now) if market_open is None else market_open
+    return evaluate_tick(tick, now, market_open)["quote_fresh"]
 
 
-def _format_kite_ticks(ticks: dict, instrument_frame: pd.DataFrame) -> pd.DataFrame:
+def fresh_trade(tick, now=None, market_open=None):
+    now = now if now is not None else _india_now()
+    market_open = market_session_open(now) if market_open is None else market_open
+    return evaluate_tick(tick, now, market_open)["trade_fresh"]
+
+
+def fresh_candle(candle_start, tick, now=None, market_open=None):
+    now = now if now is not None else _india_now()
+    market_open = market_session_open(now) if market_open is None else market_open
+    return candle_matches_fresh_trade(candle_start, tick, now, market_open)
+
+
+def _format_kite_ticks(ticks: dict, instrument_frame: pd.DataFrame, now=None, market_open=None) -> pd.DataFrame:
     if not ticks or instrument_frame is None or instrument_frame.empty:
         return pd.DataFrame()
     lookup, _ = _cached_kite_instrument_lookup(instrument_frame)
+    now = now if now is not None else _india_now()
+    market_open = market_session_open(now) if market_open is None else market_open
     rows = []
     for token, tick in ticks.items():
         meta = lookup.get(int(token))
         if not meta:
             continue
         ohlc = tick.get("ohlc") or {}
+        quality = evaluate_tick(tick, now, market_open)
         rows.append({
             "Exchange": meta.get("exchange"), "Symbol": meta.get("tradingsymbol"),
             "Company": meta.get("name"), "LTP": tick.get("last_price"),
@@ -1445,8 +1466,8 @@ def _format_kite_ticks(ticks: dict, instrument_frame: pd.DataFrame) -> pd.DataFr
             "Volume": tick.get("volume_traded"), "Last Tick": tick.get("received_at"),
             "Exchange Time": str(tick.get("exchange_timestamp") or ""),
             "Last Trade Time": str(tick.get("last_trade_time") or ""),
-            "Feed Status": "LIVE" if fresh_tick(tick) else "STALE / CLOSED",
-            "Data Source": "Zerodha", **tick_ages(tick, pd.Timestamp(_india_now())),
+            "Feed Status": quality["status"],
+            "Data Source": "Zerodha", "Tick Age (s)": quality["exchange_age"], "Trade Age (s)": quality["trade_age"],
         })
     frame = pd.DataFrame(rows)
     if not frame.empty:
@@ -1455,7 +1476,8 @@ def _format_kite_ticks(ticks: dict, instrument_frame: pd.DataFrame) -> pd.DataFr
 
 
 # ----------------------------- SIDEBAR ----------------------------
-st.sidebar.header("01 · Market & universe")
+active_page = st.sidebar.selectbox("Open section", ['Live Data', 'Market Scanner', 'Single Stock + AI', 'V3 Integrated Analysis', 'V4 Master Report', 'Sector Strength', 'Risk Calculator', 'Backtesting', 'Trading Journal', 'Guide & Setup'], key="mp_active_page")
+st.sidebar.header("Market & universe")
 exchange = st.sidebar.selectbox("Exchange", ["NSE", "BSE"])
 mode = st.sidebar.radio("Trading mode", ["Swing", "Intraday"], horizontal=True)
 period, interval = ("1y", "1d") if mode == "Swing" else ("1mo", "15m")
@@ -1498,20 +1520,21 @@ st.sidebar.caption("Market prices and candles use Zerodha only. Yahoo fundamenta
 st.sidebar.info("Order APIs are not connected. MarketPilot is analysis-only.")
 with st.sidebar.expander("Market data status & EOD validation"):
     st.caption("Zerodha historical candles are checked for missing/invalid OHLC values, duplicate timestamps and incomplete current candles.")
-    status_interval = "15m" if mode == "Intraday" else "1d"
-    status_period = "1mo" if mode == "Intraday" else "1mo"
-    try:
-        status_ticker = "^NSEI" if exchange == "NSE" else "^BSESN"
-        status_frame = get_history(status_ticker, status_period, status_interval)
-        health = market_data_health(status_frame, status_interval)
-        st.metric("Data feed status", health["status"])
-        st.write(f"**Index:** {status_ticker}")
-        st.write(f"**Latest candle:** {health['last_bar'] or 'Unavailable'}")
-        st.write(f"**Age:** {health['age_text']}")
-        for warning in health['warnings']:
-            st.caption("• " + warning)
-    except Exception as data_exc:
-        st.error(f"Data health check failed: {data_exc}")
+    if st.button("Check historical index data", key="mp_index_check"):
+        status_interval = "15m" if mode == "Intraday" else "1d"
+        status_period = "1mo" if mode == "Intraday" else "1mo"
+        try:
+            status_ticker = "^NSEI" if exchange == "NSE" else "^BSESN"
+            status_frame = get_history(status_ticker, status_period, status_interval)
+            health = market_data_health(status_frame, status_interval)
+            st.metric("Data feed status", health["status"])
+            st.write(f"**Index:** {status_ticker}")
+            st.write(f"**Latest candle:** {health['last_bar'] or 'Unavailable'}")
+            st.write(f"**Age:** {health['age_text']}")
+            for warning in health['warnings']:
+                st.caption("• " + warning)
+        except Exception as data_exc:
+            st.error(f"Data health check failed: {data_exc}")
     st.markdown("**Optional NSE Bhavcopy (EOD cross-check)**")
     bhavcopy_file = st.file_uploader("Upload NSE bhavcopy CSV", type=["csv"], key="nse_bhavcopy_upload")
     if bhavcopy_file is not None:
@@ -1573,8 +1596,6 @@ with st.sidebar.expander("🔴 Zerodha Live Data – Connect", expanded=True):
                 st.error(f"Authentication failed: {auth_exc}")
 
     access_token = st.session_state.get("kite_access_token", "")
-    if kite_api_key and get_secret("MARKETPILOT_HEALTH_MODE", "thread") != "worker":
-        _background_monitor(kite_api_key)
     if access_token:
         if st.session_state.get("kite_instruments", pd.DataFrame()).empty:
             try:
@@ -1658,16 +1679,11 @@ with st.sidebar.expander("🔴 Zerodha Live Data – Connect", expanded=True):
         st.caption("Access Token ઉપલબ્ધ નથી. Zerodha Login પૂર્ણ કર્યા પછી દર trading day ફરી authentication કરવું પડશે.")
 
 auto_telegram = st.sidebar.checkbox("Send Telegram alert for BUY SETUP results", value=False)
-data_provider = st.sidebar.selectbox(
-    "Scanner Data Provider",
-    ["Zerodha Live (Strict)"],
-    index=0,
-    help="Zerodha Strictમાં token/WebSocket/fresh tick ન હોય તો scan અટકશે. Yahoo fallback નહીં થાય."
-)
+data_provider = "Zerodha Live (Strict)"
 scanner_auto_refresh = st.sidebar.checkbox("Scanner Auto Refresh", value=True)
-scanner_refresh_seconds = st.sidebar.selectbox("Scanner Refresh Interval", [3, 5, 10], index=1,
+scanner_refresh_seconds = st.sidebar.selectbox("Scanner Refresh Interval", [3, 5, 10, 15, 30], index=2,
                                                 format_func=lambda x: f"{x} seconds")
-scanner_batch_size = st.sidebar.selectbox("Symbols per refresh batch", [20, 40, 60, 100], index=1)
+scanner_batch_size = st.sidebar.selectbox("Symbols per refresh batch", [5, 10, 20, 40, 60, 100], index=2)
 st.sidebar.caption("Zerodha Strict modeમાં Yahoo fallback સંપૂર્ણ બંધ છે. Research price history also uses Zerodha; missing mappings are unavailable.")
 
 # ----------------------------- APP HEADER ------------------------
@@ -1686,10 +1702,6 @@ st.warning(
 st.caption(f"Exchange calendar: {market_session(_india_now())} | IST | Technical live: Zerodha | Fundamental/news/sector: external research, not exchange-live")
 if market_session(_india_now()) == "UNVERIFIED":
     st.warning("Exchange calendar not verified. Normal session hours are provisional; check official holiday notices.")
-tab_live, tab_scan, tab_single, tab_v3, tab_master, tab_sector, tab_risk, tab_backtest, tab_journal, tab_guide = st.tabs([
-    "🔴 Live Data", "📊 Market Scanner", "🔎 Single Stock + AI", "🧠 V3 Integrated Analysis", "🏆 V4 Master Report", "🏭 Sector Strength",
-    "🧮 Risk Calculator", "🧪 Backtesting", "📒 Trading Journal", "ℹ️ Guide & Setup",
-])
 
 # ----------------------------- LIVE DASHBOARD ---------------------
 def _live_daily_history(ticker: str):
@@ -1732,9 +1744,14 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
         return pd.DataFrame(list(cache.values()))
     eligible = eligible.drop_duplicates("instrument_token").sort_values(["exchange", "tradingsymbol"])
 
-    # Bootstrap missing candle history without making thousands of simultaneous REST calls.
+    # Bootstrap only currently fresh-trade symbols, without creating minute frames for all tokens.
+    batch_ticks = manager.snapshot()[2]
+    batch_now = _india_now()
+    batch_open = market_session_open(batch_now)
+    if not batch_open:
+        return pd.DataFrame()
     bootstrap_candidates = [int(t) for t in eligible["instrument_token"].tolist()
-                            if int(t) not in hist_cache and len(manager.candle_snapshot(int(t), True)) < 60]
+                            if int(t) not in hist_cache and fresh_trade(batch_ticks.get(int(t), {}), batch_now, batch_open) and manager.candle_count(int(t)) < 60]
     boot_batch = bootstrap_candidates[:2]
     if boot_batch:
         token_rows = eligible.set_index("instrument_token")
@@ -1750,7 +1767,7 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
         st.session_state["kite_hist_bootstrap"] = hist_cache
 
     # Technical refresh: at most 60 symbols per dashboard refresh.
-    batch_size = min(60, len(eligible))  # bounded work per refresh to keep the UI responsive
+    batch_size = min(10, len(eligible))  # bounded work per refresh to keep the UI responsive
     cursor = int(st.session_state["kite_auto_rank_cursor"]) % len(eligible)
     batch = eligible.iloc[[(cursor + i) % len(eligible) for i in range(batch_size)]]
     st.session_state["kite_auto_rank_cursor"] = (cursor + batch_size) % len(eligible)
@@ -1758,11 +1775,11 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
     for _, item in batch.iterrows():
         token = int(item["instrument_token"])
         try:
-            if not fresh_tick(batch_ticks.get(token, {})):
+            if not fresh_trade(manager.tick_snapshot(token)):
                 cache[token] = {"Token":token,"Exchange":str(item["exchange"]),"Symbol":str(item["tradingsymbol"]),"Status":"STALE / NO LIVE TICK", "Action":"DATA INCOMPLETE"}
                 continue
-            live_candles = manager.candle_snapshot(token, include_current=True)
-            if live_candles.empty or not 0 <= (pd.Timestamp(_india_now()) - _to_india_timestamp(live_candles.index[-1])).total_seconds() <= 60:
+            rank_tick, live_candles = manager.tick_and_candles(token)
+            if live_candles.empty or not fresh_candle(live_candles.index[-1], rank_tick):
                 cache[token] = {"Token":token,"Symbol":str(item["tradingsymbol"]),"Status":"NO FRESH LIVE CANDLE","Action":"DATA INCOMPLETE"}
                 continue
             historical = hist_cache.get(token)
@@ -1820,7 +1837,7 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
     for t in eligible["instrument_token"].tolist():
         token_id = int(t)
         row = cache.get(token_id, {})
-        if row.get("Technical Score /10") is None:
+        if row.get("Technical Score /10") is None or not fresh_trade(manager.tick_snapshot(token_id)):
             continue
         stamp = row.get("Enrichment At")
         stale = True
@@ -1838,7 +1855,7 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
                 retry_blocked = False
         if (row.get("Enrichment Status") != "READY" or stale) and not retry_blocked:
             candidates.append(token_id)
-    enrich_batch = candidates[:2]
+    enrich_batch = candidates[:1]
     token_rows = eligible.set_index("instrument_token")
     for token in enrich_batch:
         try:
@@ -1891,135 +1908,125 @@ def _update_live_ranking(manager, live_instruments, live_tokens, live_status):
 def _render_live_dashboard():
     manager = get_kite_live_manager()
     live_status, live_message, live_ticks, live_tokens = manager.snapshot()
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("WebSocket Status", live_status)
-    m2.metric("Subscribed Instruments", f"{len(live_tokens):,}")
-    m3.metric("Fresh live instruments", f"{sum(fresh_tick(t) for t in live_ticks.values()):,}")
-    m4.metric("Latest tick time", max([x.get("received_at", "") for x in live_ticks.values()], default="N/A"))
-    fresh_count = sum(fresh_tick(t) for t in live_ticks.values())
-    h1,h2,h3 = st.columns(3)
-    h1.metric("Feed health", "LIVE" if fresh_count else "NO FRESH TICKS")
-    h2.metric("Stale / invalid ticks", len(live_ticks)-fresh_count)
-    h3.metric("No tick", len(set(live_tokens)-set(live_ticks)))
-    with st.expander("API health · background monitor", expanded=True):
-        mode_health = get_secret("MARKETPILOT_HEALTH_MODE", "thread")
-        if mode_health != "worker" and kite_api_key:
-            monitor = _background_monitor(kite_api_key)
-            if st.button("Check now", key="health_rest"):
-                monitor.check_now()
-        report = read_status()
-        h1,h2,h3 = st.columns(3)
-        h1.metric("REST API", report.get("status", "WAITING"))
-        h2.metric("Response", str(report.get("latency_ms", "—")) + " ms")
-        h3.metric("Report age", str(report.get("report_age_s", "—")) + " s")
-        st.caption("Last check UTC: " + str(report.get("checked", "Not checked")))
-        st.caption("Independent of browser refresh. Cloud hibernation stops in-app threads; VPS worker runs while its host is on.")
-        issues = st.session_state.get("mp_mapping_issues", {})
-        if issues:
-            st.dataframe(pd.DataFrame([{"Instrument":k,"Issue":v} for k,v in issues.items()]),hide_index=True)
-    st.info(live_message or "Zerodha connection not started. Use the sidebar connection panel.")
+    now = _india_now()
+    market_open = market_session_open(now)
+    freshness = [evaluate_tick(t, now, market_open) for t in live_ticks.values()] if live_status == "CONNECTED" else []
+    fresh_count = sum(q["quote_fresh"] for q in freshness)
+    trade_count = sum(q["trade_fresh"] for q in freshness)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("WebSocket", live_status)
+    m2.metric("Fresh quotes / subscribed", f"{fresh_count}/{len(live_tokens)}")
+    m3.metric("Fresh traded prices", trade_count)
+    st.caption("Fresh: exchange tick and receive age ≤ 60s. A recent quote can have an older last trade.")
+    if not live_tokens:
+        st.info("Start Live Quotes from the sidebar.")
     live_instruments = st.session_state.get("kite_instruments", pd.DataFrame())
-    live_frame = _format_kite_ticks(live_ticks, live_instruments)
+    live_frame = _format_kite_ticks(live_ticks, live_instruments, now, market_open)
+    if live_status != "CONNECTED" and not live_frame.empty:
+        live_frame["Feed Status"] = "DISCONNECTED / LAST RECEIVED"
     if not live_frame.empty:
         search_live = st.text_input("Filter live symbols", key="kite_live_filter").strip().upper()
         shown_live = live_frame
         if search_live:
             shown_live = shown_live[shown_live["Symbol"].astype(str).str.contains(search_live, regex=False)]
-        st.dataframe(shown_live, use_container_width=True, hide_index=True)
-        st.download_button("Download current live snapshot CSV", shown_live.to_csv(index=False).encode("utf-8"), file_name="MarketPilot_Kite_Live_Snapshot.csv", mime="text/csv")
+        columns = ["Exchange","Symbol","LTP","Tick Age (s)","Trade Age (s)","Feed Status"]
+        st.dataframe(shown_live[columns], use_container_width=True, hide_index=True, height=420)
+        if st.checkbox("Show detailed quotes / CSV", value=False, key="mp_live_details"):
+            st.dataframe(shown_live, use_container_width=True, hide_index=True, height=320)
+            st.download_button("Download live CSV", shown_live.to_csv(index=False).encode("utf-8"), file_name="MarketPilot_Kite_Live_Snapshot.csv", mime="text/csv")
 
-        st.divider()
-        st.subheader("Automatic Live Technical Scoring & Common Ranking")
-        st.caption("Historical 1-minute candles દ્વારા warm-up થાય છે; દરેક 5-સેકન્ડ refreshમાં વધુમાં વધુ 2 નવા શેરનું historical bootstrap અને 2 શેરનું Fundamental/News/Sector enrichment થાય છે. Technical ranking 60 શેરના batchesમાં અપડેટ થાય છે. બધા external research components TTL cacheમાં રહે છે; ગેરહાજર ડેટા માટે ખોટા પોઇન્ટ ઉમેરાતા નથી અને Coverage Gate લાગુ રહે છે.")
-        auto_rank = _update_live_ranking(manager, live_instruments, live_tokens, live_status)
-        if not auto_rank.empty and "Token" in auto_rank:
-            auto_rank = auto_rank.loc[auto_rank["Token"].map(lambda t: fresh_tick(live_ticks.get(t, {})))].copy()
-            if "Last Candle" in auto_rank:
-                def rank_candle_fresh(value):
+        if enable_live_ranking:
+            st.divider()
+            st.subheader("Automatic Live Technical Scoring & Common Ranking")
+            st.caption("Historical 1-minute candles દ્વારા warm-up થાય છે; દરેક 15-સેકન્ડ refreshમાં મર્યાદિત historical bootstrap અને એક શેરનું research enrichment થાય છે. આ વિકલ્પ સામાન્ય Live Quote display કરતાં ધીમો છે. બધા external research components TTL cacheમાં રહે છે; ગેરહાજર ડેટા માટે ખોટા પોઇન્ટ ઉમેરાતા નથી અને Coverage Gate લાગુ રહે છે.")
+            auto_rank = _update_live_ranking(manager, live_instruments, live_tokens, live_status) if market_open and live_status == "CONNECTED" else pd.DataFrame()
+            if not auto_rank.empty and "Token" in auto_rank:
+                rank_now = _india_now()
+                rank_ticks = manager.snapshot()[2]
+                auto_rank = auto_rank.loc[auto_rank["Token"].map(lambda t: fresh_trade(rank_ticks.get(t, {}), rank_now, market_open))].copy()
+                if "Last Candle" in auto_rank:
+                    keep = [fresh_candle(row.get("Last Candle"), rank_ticks.get(row.get("Token"), {}), rank_now, market_open) for row in auto_rank.to_dict("records")]
+                    auto_rank = auto_rank.loc[keep].copy()
+                if "Rank" in auto_rank:
+                    auto_rank["Rank"] = pd.Series(pd.NA, index=auto_rank.index, dtype="Int64")
+                    valid = auto_rank["Common Score /100"].notna() if "Common Score /100" in auto_rank else pd.Series(False,index=auto_rank.index)
+                    auto_rank.loc[valid, "Rank"] = range(1,int(valid.sum())+1)
+            if not auto_rank.empty:
+                st.metric("Ranked / cached subscribed symbols", f"{len(auto_rank):,}")
+                rank_cols = [c for c in ["Rank", "Exchange", "Symbol", "Price", "Technical Score /10", "Common Score /100", "Coverage %", "Action", "RSI", "ADX", "Signal", "Last Candle", "Status"] if c in auto_rank.columns]
+                st.dataframe(auto_rank[rank_cols], use_container_width=True, hide_index=True)
+                st.download_button("Download Automatic Live Ranking CSV", auto_rank.to_csv(index=False).encode("utf-8"), file_name="MarketPilot_Automatic_Live_Ranking.csv", mime="text/csv")
+            else:
+                st.info("Historical bootstrap અને live candles મળતાં ranking આપમેળે શરૂ થશે. Bootstrap API rate-limitને ધ્યાનમાં રાખીને ધીમે ધીમે થાય છે.")
+    
+        if st.checkbox("Single-stock live analysis", value=False, key="mp_single_live_details"):
+            st.divider()
+            st.subheader("Live Candles → Technical Analysis → V4 Common Score")
+            st.caption("Selected stock માટે Kite Historical 1-minute candles ને WebSocket થી બનેલી live candles સાથે merge કરીને V4 Technical Engine અને Common Score ચલાવો.")
+            options = live_instruments[live_instruments["instrument_token"].isin(live_tokens)].copy()
+            options["display"] = options["exchange"].astype(str) + ":" + options["tradingsymbol"].astype(str)
+            if not options.empty:
+                selected_display = st.selectbox("Live analysis stock", options["display"].tolist(), key="kite_live_analysis_symbol")
+                selected_row = options.loc[options["display"] == selected_display].iloc[0]
+                if st.button("Run Live Technical + Common Score", key="kite_run_live_common", type="primary"):
                     try:
-                        return 0 <= (pd.Timestamp(_india_now()) - _to_india_timestamp(value)).total_seconds() <= 60
-                    except Exception:
-                        return False
-                auto_rank = auto_rank.loc[auto_rank["Last Candle"].map(rank_candle_fresh)]
-            if "Rank" in auto_rank:
-                auto_rank["Rank"] = pd.Series(pd.NA, index=auto_rank.index, dtype="Int64")
-                valid = auto_rank["Common Score /100"].notna() if "Common Score /100" in auto_rank else pd.Series(False,index=auto_rank.index)
-                auto_rank.loc[valid, "Rank"] = range(1,int(valid.sum())+1)
-        if not auto_rank.empty:
-            st.metric("Ranked / cached subscribed symbols", f"{len(auto_rank):,}")
-            rank_cols = [c for c in ["Rank", "Exchange", "Symbol", "Price", "Technical Score /10", "Common Score /100", "Coverage %", "Action", "RSI", "ADX", "Signal", "Last Candle", "Status"] if c in auto_rank.columns]
-            st.dataframe(auto_rank[rank_cols], use_container_width=True, hide_index=True)
-            st.download_button("Download Automatic Live Ranking CSV", auto_rank.to_csv(index=False).encode("utf-8"), file_name="MarketPilot_Automatic_Live_Ranking.csv", mime="text/csv")
-        else:
-            st.info("Historical bootstrap અને live candles મળતાં ranking આપમેળે શરૂ થશે. Bootstrap API rate-limitને ધ્યાનમાં રાખીને ધીમે ધીમે થાય છે.")
-
-        st.divider()
-        st.subheader("Live Candles → Technical Analysis → V4 Common Score")
-        st.caption("Selected stock માટે Kite Historical 1-minute candles ને WebSocket થી બનેલી live candles સાથે merge કરીને V4 Technical Engine અને Common Score ચલાવો.")
-        options = live_instruments[live_instruments["instrument_token"].isin(live_tokens)].copy()
-        options["display"] = options["exchange"].astype(str) + ":" + options["tradingsymbol"].astype(str)
-        if not options.empty:
-            selected_display = st.selectbox("Live analysis stock", options["display"].tolist(), key="kite_live_analysis_symbol")
-            selected_row = options.loc[options["display"] == selected_display].iloc[0]
-            if st.button("Run Live Technical + Common Score", key="kite_run_live_common", type="primary"):
-                try:
-                    token = int(selected_row["instrument_token"])
-                    if not fresh_tick(live_ticks.get(token, {})):
-                        raise ValueError("No fresh exchange tick; live analysis blocked")
-                    with st.spinner("Fetching historical candles and calculating live analysis…"):
-                        hist = fetch_historical_candles(kite_api_key, st.session_state.get("kite_access_token", ""), token, days=60, interval="minute")
-                        daily_hist = fetch_historical_candles(kite_api_key, st.session_state.get("kite_access_token", ""), token, days=365, interval="day")
-                        live_candles = manager.candle_snapshot(token, include_current=True)
-                        if live_candles.empty or not 0 <= (pd.Timestamp(_india_now()) - _to_india_timestamp(live_candles.index[-1])).total_seconds() <= 60:
-                            raise ValueError("Fresh live candle required")
-                        combined = pd.concat([hist, live_candles]).sort_index()
-                        combined = combined[~combined.index.duplicated(keep="last")]
-                        symbol = str(selected_row["tradingsymbol"])
-                        ex = str(selected_row["exchange"])
-                        tech, tech_error = analyze_stock(symbol, ex, "60d", "1m", "Intraday", "UNKNOWN", raw_override=combined, daily_override=daily_hist)
-                        if tech is None:
-                            st.error(tech_error)
-                        else:
-                            ticker = symbol + (".NS" if ex == "NSE" else ".BO")
-                            fund = fundamental_assessment_v3(ticker)
-                            company = str(selected_row.get("name", symbol))
-                            headlines = fetch_comprehensive_news(symbol, company, limit=24)
-                            news_assess = gemini_news_assessment(symbol, company, headlines)
-                            sector_name = str((fund.get("Profile") or {}).get("sector", ""))
-                            sector_result = sector_assessment_for_stock(ticker, sector_name, ex)
-                            common = master_score_v4(tech, fund, news_assess, sector_result, holding=False)
-                            st.session_state["kite_live_analysis_result"] = {"technical":tech, "fundamental":fund, "news":news_assess, "sector":sector_result, "common":common, "symbol":selected_display}
-                    result = st.session_state.get("kite_live_analysis_result")
-                    if result and result.get("symbol") == selected_display:
-                        common = result["common"]
-                        a,b,c,d = st.columns(4)
-                        a.metric("V4 Common Score", f"{common['Score'] if common['Score'] is not None else 'N/A'}/100")
-                        b.metric("Recommendation", common["Action"])
-                        c.metric("Data Coverage", f"{common['Coverage']}%")
-                        d.metric("Live Technical Score", f"{result['technical']['Score']}/10")
-                        st.write("**Live technical details**")
-                        st.dataframe(pd.DataFrame([{"Price":result['technical']['Price'], "RSI":result['technical']['RSI'], "EMA20":result['technical']['EMA20'], "EMA50":result['technical']['EMA50'], "ADX":result['technical']['ADX'], "Volume Ratio":result['technical']['Volume Ratio'], "Signal":result['technical']['Signal'], "Data Status":result['technical']['Data Status']}]), use_container_width=True, hide_index=True)
-                        st.write("**Common Score components**")
-                        st.json({"Components":common["Components"], "AI Consistency":common["AI"], "Fundamental Coverage":fund.get("Coverage"), "News Method":news_assess.get("Method"), "Sector Method":sector_result.get("Method")})
-                        st.caption("Live candleની હાલની મિનિટ અધૂરી હોઈ શકે છે. Score દરેક નવી candle પર આપમેળે ફરી ગણાતો નથી; આ બટન દબાવી ફરી ગણવો. Fundamental/News/Sector તેમના પોતાના refresh interval પ્રમાણે બદલાય છે.")
-                except Exception as live_analysis_exc:
-                    st.error(f"Live analysis failed: {type(live_analysis_exc).__name__}: {live_analysis_exc}")
-        else:
-            st.info("Live subscriptionમાં હાલ કોઈ mapped instruments નથી.")
+                        token = int(selected_row["instrument_token"])
+                        if not fresh_trade(manager.tick_snapshot(token)):
+                            raise ValueError("No fresh exchange tick; live analysis blocked")
+                        with st.spinner("Fetching historical candles and calculating live analysis…"):
+                            hist = fetch_historical_candles(kite_api_key, st.session_state.get("kite_access_token", ""), token, days=60, interval="minute")
+                            daily_hist = fetch_historical_candles(kite_api_key, st.session_state.get("kite_access_token", ""), token, days=365, interval="day")
+                            live_candles = manager.candle_snapshot(token, include_current=True)
+                            if live_candles.empty or not fresh_candle(live_candles.index[-1], manager.tick_snapshot(token)):
+                                raise ValueError("Fresh live candle required")
+                            combined = pd.concat([hist, live_candles]).sort_index()
+                            combined = combined[~combined.index.duplicated(keep="last")]
+                            symbol = str(selected_row["tradingsymbol"])
+                            ex = str(selected_row["exchange"])
+                            tech, tech_error = analyze_stock(symbol, ex, "60d", "1m", "Intraday", "UNKNOWN", raw_override=combined, daily_override=daily_hist)
+                            if tech is None:
+                                st.error(tech_error)
+                            else:
+                                ticker = symbol + (".NS" if ex == "NSE" else ".BO")
+                                fund = fundamental_assessment_v3(ticker)
+                                company = str(selected_row.get("name", symbol))
+                                headlines = fetch_comprehensive_news(symbol, company, limit=24)
+                                news_assess = gemini_news_assessment(symbol, company, headlines)
+                                sector_name = str((fund.get("Profile") or {}).get("sector", ""))
+                                sector_result = sector_assessment_for_stock(ticker, sector_name, ex)
+                                common = master_score_v4(tech, fund, news_assess, sector_result, holding=False)
+                                st.session_state["kite_live_analysis_result"] = {"technical":tech, "fundamental":fund, "news":news_assess, "sector":sector_result, "common":common, "symbol":selected_display}
+                        result = st.session_state.get("kite_live_analysis_result")
+                        if result and result.get("symbol") == selected_display:
+                            common = result["common"]
+                            a,b,c,d = st.columns(4)
+                            a.metric("V4 Common Score", f"{common['Score'] if common['Score'] is not None else 'N/A'}/100")
+                            b.metric("Recommendation", common["Action"])
+                            c.metric("Data Coverage", f"{common['Coverage']}%")
+                            d.metric("Live Technical Score", f"{result['technical']['Score']}/10")
+                            st.write("**Live technical details**")
+                            st.dataframe(pd.DataFrame([{"Price":result['technical']['Price'], "RSI":result['technical']['RSI'], "EMA20":result['technical']['EMA20'], "EMA50":result['technical']['EMA50'], "ADX":result['technical']['ADX'], "Volume Ratio":result['technical']['Volume Ratio'], "Signal":result['technical']['Signal'], "Data Status":result['technical']['Data Status']}]), use_container_width=True, hide_index=True)
+                            st.write("**Common Score components**")
+                            st.json({"Components":common["Components"], "AI Consistency":common["AI"], "Fundamental Coverage":fund.get("Coverage"), "News Method":news_assess.get("Method"), "Sector Method":sector_result.get("Method")})
+                            st.caption("Live candleની હાલની મિનિટ અધૂરી હોઈ શકે છે. Score દરેક નવી candle પર આપમેળે ફરી ગણાતો નથી; આ બટન દબાવી ફરી ગણવો. Fundamental/News/Sector તેમના પોતાના refresh interval પ્રમાણે બદલાય છે.")
+                    except Exception as live_analysis_exc:
+                        st.error(f"Live analysis failed: {type(live_analysis_exc).__name__}: {live_analysis_exc}")
+            else:
+                st.info("Live subscriptionમાં હાલ કોઈ mapped instruments નથી.")
     else:
         st.warning("હજુ Live Tick મળ્યા નથી. Market hours દરમિયાન WebSocket connection અને instrument subscription ચકાસો.")
 
-with tab_live:
+if active_page == 'Live Data':
     st.subheader("Market command centre · Live feed")
     st.caption("Analysis-only integration. No order placement, modification or cancellation functions are included.")
-    st.caption("IST · Freshness limit 60 seconds · FULL mode · Analysis only")
+    enable_live_ranking = st.checkbox("Automatic Common Score ranking (slower)", value=False, key="mp_enable_live_ranking")
     try:
-        live_fragment = st.fragment(run_every="5s")(_render_live_dashboard)
+        live_fragment = st.fragment(run_every="15s" if enable_live_ranking else "5s")(_render_live_dashboard)
         live_fragment()
     except AttributeError:
         _render_live_dashboard()
         st.caption("Auto-refresh માટે Streamlitનું નવું version જરૂરી છે; જરૂર પડે તો page refresh કરો.")
-    st.caption("FULL mode provides exchange timestamps. Only mapped NSE 500 / BSE 500 constituents are subscribed. Release: V4 Recovery 2026-12-17.")
+    st.caption("NSE 500 / BSE 500 · Release: V4 Performance 2026-12-18.")
 
 
 
@@ -2081,14 +2088,14 @@ def _zerodha_scanner_inputs(symbol: str, exchange_name: str, mode_name: str,
         diag.update({"Feed Status": "MAPPING_ERROR", "Skip Reason": "Instrument not subscribed to WebSocket."})
         return None, None, diag, diag["Skip Reason"]
 
-    tick = (live_ticks or {}).get(token)
+    tick = manager.tick_snapshot(token) if manager is not None else (live_ticks or {}).get(token)
     if not tick:
         diag.update({"Feed Status": "NO_TICK", "Skip Reason": "No WebSocket tick received."})
         return None, None, diag, diag["Skip Reason"]
 
     diag["LTP"] = pd.to_numeric(tick.get("last_price"), errors="coerce")
     receive_stamp = tick.get("received_at")
-    trade_stamp = tick.get("last_trade_time") or tick.get("exchange_timestamp")
+    trade_stamp = tick.get("last_trade_time")
     diag["Last Tick Time"] = _scanner_fmt_timestamp(receive_stamp)
     diag["Last Trade Time"] = _scanner_fmt_timestamp(trade_stamp)
     receive_age = _scanner_age_seconds(now, receive_stamp)
@@ -2100,10 +2107,10 @@ def _zerodha_scanner_inputs(symbol: str, exchange_name: str, mode_name: str,
         diag.update({"Feed Status": "NO_TICK", "Skip Reason": "Invalid LTP in WebSocket tick."})
         return None, None, diag, diag["Skip Reason"]
 
-    if market_open and not fresh_tick(tick):
+    if not market_open or not fresh_trade(tick, now, market_open):
         diag.update({
-            "Feed Status": "STALE",
-            "Skip Reason": f"Tick stale/invalid (receive={_scanner_fmt_age(receive_age)}, trade={_scanner_fmt_age(trade_age)})."
+            "Feed Status": evaluate_tick(tick, now, market_open)["status"],
+            "Skip Reason": f"Fresh traded price required (receive={_scanner_fmt_age(receive_age)}, trade={_scanner_fmt_age(trade_age)})."
         })
         return None, None, diag, diag["Skip Reason"]
 
@@ -2116,13 +2123,19 @@ def _zerodha_scanner_inputs(symbol: str, exchange_name: str, mode_name: str,
     try:
         if mode_name == "Intraday":
             historical = _cached_kite_history(api_key, access_token, token, 60, "15minute")
-            live_1m = manager.candle_snapshot(token, include_current=True)
+            daily = _cached_kite_history(api_key, access_token, token, 365, "day")
+            tick, live_1m = manager.tick_and_candles(token)
+            now = pd.Timestamp(_india_now())
+            quality = evaluate_tick(tick, now, market_session_open(now))
+            diag.update({"LTP":tick.get("last_price"), "Last Tick Time":_scanner_fmt_timestamp(tick.get("received_at")),
+                         "Last Trade Time":_scanner_fmt_timestamp(tick.get("last_trade_time")),
+                         "Tick Age":_scanner_fmt_age(quality["exchange_age"])})
             if live_1m is None:
                 live_1m = pd.DataFrame()
             if not live_1m.empty:
                 candle_stamp = live_1m.index.max()
                 diag["Last Candle Time"] = _scanner_fmt_timestamp(candle_stamp)
-                candle_age = _scanner_age_seconds(now, candle_stamp)
+                candle_age = quality["trade_age"]
                 diag["Candle Age"] = _scanner_fmt_age(candle_age)
             else:
                 candle_age = None
@@ -2130,7 +2143,7 @@ def _zerodha_scanner_inputs(symbol: str, exchange_name: str, mode_name: str,
             if market_open and live_1m.empty:
                 diag.update({"Feed Status": "NO_CANDLE", "Skip Reason": "No live WebSocket 1-minute candle."})
                 return None, None, diag, diag["Skip Reason"]
-            if market_open and (candle_age is None or candle_age > 60):
+            if live_1m.empty or not fresh_candle(candle_stamp, tick, now):
                 diag.update({"Feed Status": "STALE", "Skip Reason": f"Live 1-minute candle stale ({_scanner_fmt_age(candle_age)})."})
                 return None, None, diag, diag["Skip Reason"]
 
@@ -2148,13 +2161,20 @@ def _zerodha_scanner_inputs(symbol: str, exchange_name: str, mode_name: str,
                     historical_candle_age = _scanner_age_seconds(now, historical_candle_stamp)
                     diag["Candle Age"] = _scanner_fmt_age(historical_candle_age)
             diag["Feed Status"] = "LIVE" if market_open and not live_1m.empty else "HISTORICAL"
-            daily = _cached_kite_history(api_key, access_token, token, 365, "day")
             if combined is None or combined.empty:
                 diag.update({"Feed Status": "NO_CANDLE", "Skip Reason": "No usable Zerodha candle data."})
                 return None, None, diag, diag["Skip Reason"]
             return combined, daily, diag, None
 
         daily = _cached_kite_history(api_key, access_token, token, 365, "day").copy()
+        tick = manager.tick_snapshot(token)
+        now = pd.Timestamp(_india_now())
+        quality = evaluate_tick(tick, now, market_session_open(now))
+        if not quality["trade_fresh"]:
+            diag.update({"Feed Status":quality["status"], "Skip Reason":"Fresh traded price required after historical fetch."})
+            return None, None, diag, diag["Skip Reason"]
+        diag.update({"LTP":tick.get("last_price"), "Last Tick Time":_scanner_fmt_timestamp(tick.get("received_at")),
+                     "Last Trade Time":_scanner_fmt_timestamp(tick.get("last_trade_time")), "Tick Age":_scanner_fmt_age(quality["exchange_age"])})
         ohlc = tick.get("ohlc") or {}
         last_price = float(diag["LTP"])
         day_row = {
@@ -2175,7 +2195,7 @@ def _zerodha_scanner_inputs(symbol: str, exchange_name: str, mode_name: str,
         combined = pd.concat([daily, live_daily]).sort_index()
         combined = combined[~combined.index.duplicated(keep="last")]
         diag["Last Candle Time"] = _scanner_fmt_timestamp(today)
-        diag["Candle Age"] = _scanner_fmt_age(_scanner_age_seconds(now, today))
+        diag["Candle Age"] = _scanner_fmt_age(quality["trade_age"])
         diag["Feed Status"] = "LIVE" if market_open else "HISTORICAL"
         return combined, None, diag, None
     except Exception as exc:
@@ -2194,10 +2214,10 @@ for _key, _default in {
     if _key not in st.session_state:
         st.session_state[_key] = _default
 
-with tab_scan:
+if active_page == 'Market Scanner':
     st.subheader("Market scanner · Momentum & breakout")
     st.caption(f"{exchange} · {universe} · {mode} · {universe_note}")
-    st.caption("Strict Zerodha modeમાં Yahoo fallback બંધ છે. Market hours દરમિયાન fresh tick અને live candle ન હોય તો સંબંધિત શેર skip થશે.")
+    st.caption("Fresh quote અને fresh trade ≤60s; candleની freshness actual trade time પરથી. Scoreનું analysis time અલગ છે.")
 
     provider_is_zerodha = data_provider == "Zerodha Live (Strict)"
     if st.session_state.scanner_provider_lock != (data_provider, exchange, universe, mode):
@@ -2208,24 +2228,6 @@ with tab_scan:
         st.session_state.scanner_cursor = 0
         st.session_state.scanner_cycle = 0
         st.session_state.scanner_provider_lock = (data_provider, exchange, universe, mode)
-
-    kite_manager = get_kite_live_manager() if provider_is_zerodha else None
-    if provider_is_zerodha:
-        socket_status, socket_message, current_ticks, current_tokens = kite_manager.snapshot()
-        token_ready = bool(st.session_state.get("kite_access_token"))
-        connection_ready = socket_status in {"CONNECTED", "CONNECTED_NO_TICKS", "CONNECTING"}
-        has_fresh_tick = any(fresh_tick(t) for t in current_ticks.values())
-        hc1, hc2, hc3 = st.columns(3)
-        hc1.metric("WebSocket Connection", socket_status)
-        hc2.metric("Feed Health", "TICKS RECEIVED" if has_fresh_tick else "NO TICKS")
-        hc3.metric("Subscribed Instruments", f"{len(current_tokens):,}")
-        st.caption(socket_message or "No WebSocket status message.")
-        if not token_ready:
-            st.error("Strict Zerodha: Access Token ઉપલબ્ધ નથી. Yahoo fallback બંધ છે; scanner pause રહેશે.")
-        elif not connection_ready:
-            st.error(f"Strict Zerodha: WebSocket active નથી ({socket_status}). Yahoo fallback બંધ છે; scanner pause રહેશે.")
-    else:
-        st.warning("Yahoo Finance (Delayed / Unverified) mode સ્પષ્ટ રીતે પસંદ કરેલ છે. આ ડેટા LIVE exchange feed નથી.")
 
     control1, control2 = st.columns([1, 1])
     run_batch = control1.button("▶ Run / Continue Batch", type="primary", disabled=not symbols, use_container_width=True)
@@ -2272,8 +2274,16 @@ with tab_scan:
             cursor = 0
             st.session_state.scanner_cursor = 0
             st.session_state.scanner_cycle += 1
+        if not market_session_open(_india_now()):
+            st.session_state.scanner_runtime_error = "Market closed; live scanner paused."
+            return
         end = min(len(symbols), cursor + int(scanner_batch_size))
+        processed = cursor
+        started = time.monotonic()
         for symbol in symbols[cursor:end]:
+            if processed > cursor and time.monotonic() - started >= 3.0:
+                break
+            processed += 1
             diag = {
                 "Symbol": symbol, "LTP": None, "Last Tick Time": "—", "Last Trade Time": "—",
                 "Last Candle Time": "—", "Tick Age": "—", "Candle Age": "—",
@@ -2289,16 +2299,8 @@ with tab_scan:
                         result_error = err
                         result = None
                     else:
-                        # Only recalculate analysis when the tick or candle snapshot changes.
-                        token_map, symbol_map = _cached_kite_instrument_lookup(instrument_frame)
-                        token = symbol_map.get((exchange.upper(), symbol.upper()))
-                        tick = ticks.get(token, {}) if token is not None else {}
-                        candle = manager.candle_snapshot(token, include_current=True) if token is not None else pd.DataFrame()
-                        candle_sig = ""
-                        if candle is not None and not candle.empty:
-                            last_row = candle.iloc[-1]
-                            candle_sig = f"{candle.index[-1]}|{last_row.get('Open')}|{last_row.get('High')}|{last_row.get('Low')}|{last_row.get('Close')}|{last_row.get('Volume')}"
-                        signature = f"{tick.get('received_at')}|{tick.get('last_trade_time')}|{tick.get('exchange_timestamp')}|{tick.get('last_price')}|{candle_sig}"
+                        # Ignore quote heartbeat changes; recompute only on actual OHLCV change.
+                        signature = repr((raw.index[-1], tuple(raw.iloc[-1][c] for c in ("Open","High","Low","Close","Volume"))))
                         previous_signature = st.session_state.scanner_signatures.get(symbol)
                         if signature == previous_signature and symbol in {r.get("Symbol") for r in st.session_state.scan_results}:
                             result_error = None
@@ -2318,10 +2320,14 @@ with tab_scan:
                         diag["Feed Status"] = "HISTORICAL"
 
                 if result == "UNCHANGED":
-                    # Keep prior analysis but refresh diagnostic ages/timestamps.
-                    pass
+                    for old_result in st.session_state.scan_results:
+                        if old_result.get("Symbol") == symbol:
+                            old_result.update({k:diag[k] for k in ("Last Tick Time","Last Trade Time","Last Candle Time","Tick Age","Candle Age","Feed Status")})
+                            old_result["Data Age"] = diag["Tick Age"]
+                            break
                 elif result:
                     result.update({
+                        "Analyzed At IST": _india_now().isoformat(timespec="seconds"),
                         "Data Source": diag["Data Source"],
                         "Last Tick Time": diag["Last Tick Time"],
                         "Last Trade Time": diag["Last Trade Time"],
@@ -2356,14 +2362,19 @@ with tab_scan:
                 st.session_state.scanner_diag_rows.append(diag)
                 st.session_state.scan_errors.append((symbol, diag["Skip Reason"]))
 
-        st.session_state.scanner_cursor = end
-        st.session_state.scanner_last_cycle_complete = end >= len(symbols)
+        st.session_state.scanner_cursor = processed
+        st.session_state.scanner_last_cycle_complete = processed >= len(symbols)
         st.session_state.scanner_runtime_error = ""
 
         if st.session_state.scanner_last_cycle_complete and auto_telegram:
             current_cycle = st.session_state.scanner_cycle
             if st.session_state.scanner_telegram_cycle_sent != current_cycle:
-                buy_results = [r for r in st.session_state.scan_results if r.get("Signal") == "BUY SETUP"]
+                _, alert_lookup = _cached_kite_instrument_lookup(instrument_frame)
+                alert_now = _india_now()
+                alert_open = market_session_open(alert_now)
+                alert_ticks = manager.snapshot()[2] if provider_is_zerodha else {}
+                buy_results = [r for r in st.session_state.scan_results if r.get("Signal") == "BUY SETUP"
+                               and fresh_trade(alert_ticks.get(alert_lookup.get((exchange.upper(), str(r.get("Symbol","")).upper())), {}), alert_now, alert_open)]
                 if buy_results:
                     alert_lines = ["MarketPilot BUY SETUP scan alerts (rule-based; verify before acting):"]
                     for item in buy_results[:20]:
@@ -2387,57 +2398,51 @@ with tab_scan:
 
         if provider_is_zerodha:
             ws_status, ws_message, ticks, subscribed_tokens = get_kite_live_manager().snapshot()
-            connection_label = ws_status
-            feed_label = "LIVE" if any(fresh_tick(t) for t in ticks.values()) else "STALE / NO LIVE TICKS"
-            c1, c2 = st.columns(2)
-            c1.metric("WebSocket Connection", connection_label)
-            c2.metric("Data Feed Health", feed_label)
+            scan_now = _india_now()
+            scan_open = market_session_open(scan_now) and ws_status == "CONNECTED"
+            quote_count = sum(fresh_tick(t, scan_now, scan_open) for t in ticks.values())
+            st.caption(f"WebSocket: {ws_status} · Fresh quotes: {quote_count}/{len(subscribed_tokens)}")
 
         if st.session_state.scanner_runtime_error:
             st.error(st.session_state.scanner_runtime_error)
         if st.session_state.get("scanner_telegram_note"):
             st.caption(st.session_state.scanner_telegram_note)
 
-        diagnostics = pd.DataFrame(st.session_state.scanner_diag_rows)
-        st.markdown("### Live Data Diagnostics")
-        diagnostic_columns = [
-            "Symbol", "LTP", "Last Tick Time", "Last Trade Time", "Last Candle Time",
-            "Tick Age", "Candle Age", "Data Source", "Feed Status", "Skip Reason"
-        ]
-        if not diagnostics.empty:
-            diagnostics = diagnostics.reindex(columns=diagnostic_columns)
-            st.dataframe(diagnostics, use_container_width=True, hide_index=True)
-            st.download_button(
-                "Download Live Data Diagnostics CSV",
-                diagnostics.to_csv(index=False).encode("utf-8"),
-                file_name=f"{exchange}_{universe.replace(' ','_')}_live_diagnostics.csv",
-                mime="text/csv",
-                key="scanner_live_diag_download",
-            )
-        else:
-            st.info("Diagnostics માટે Run / Continue Batch દબાવો અથવા Auto Refresh ચાલુ કરો.")
-
+        if st.checkbox("Show scan diagnostics", value=False, key="mp_show_scan_diagnostics"):
+            diagnostics = pd.DataFrame(st.session_state.scanner_diag_rows)
+            st.markdown("### Live Data Diagnostics")
+            diagnostic_columns = [
+                "Symbol", "LTP", "Last Tick Time", "Last Trade Time", "Last Candle Time",
+                "Tick Age", "Candle Age", "Data Source", "Feed Status", "Skip Reason"
+            ]
+            if not diagnostics.empty:
+                diagnostics = diagnostics.reindex(columns=diagnostic_columns)
+                st.dataframe(diagnostics, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "Download Live Data Diagnostics CSV",
+                    diagnostics.to_csv(index=False).encode("utf-8"),
+                    file_name=f"{exchange}_{universe.replace(' ','_')}_live_diagnostics.csv",
+                    mime="text/csv",
+                    key="scanner_live_diag_download",
+                )
+            else:
+                st.info("Diagnostics માટે Run / Continue Batch દબાવો અથવા Auto Refresh ચાલુ કરો.")
+    
         results = st.session_state.scan_results
         if provider_is_zerodha:
             _, lookup = _cached_kite_instrument_lookup(st.session_state.get("kite_instruments", pd.DataFrame()))
-            results = [r for r in results if fresh_tick(ticks.get(lookup.get((exchange.upper(), str(r.get("Symbol", "")).upper())), {}))]
+            results = [r for r in results if fresh_trade(ticks.get(lookup.get((exchange.upper(), str(r.get("Symbol", "")).upper())), {}), scan_now, scan_open)]
         if results:
             table = pd.DataFrame([{k: v for k, v in r.items() if k not in {"Chart", "Breakdown"}} for r in results])
+            if provider_is_zerodha:
+                table["Live LTP"] = table["Symbol"].map(lambda sym: ticks.get(lookup.get((exchange.upper(),str(sym).upper())), {}).get("last_price"))
+                table["Trade Age (s)"] = table["Symbol"].map(lambda sym: evaluate_tick(ticks.get(lookup.get((exchange.upper(),str(sym).upper())), {}), scan_now, scan_open)["trade_age"])
             f1, f2 = st.columns(2)
             signals = f1.multiselect("Signal filter", ["BUY SETUP", "WATCH", "AVOID"], default=["BUY SETUP", "WATCH", "AVOID"], key="scanner_signal_filter")
             minimum = f2.slider("Minimum score", 0.0, 10.0, 0.0, 0.5, key="scanner_min_score")
             shown = table[table["Signal"].isin(signals) & (table["Score"] >= minimum)].sort_values("Score", ascending=False)
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Analyzed", len(table))
-            m2.metric("BUY SETUP", int((table["Signal"] == "BUY SETUP").sum()))
-            m3.metric("WATCH", int((table["Signal"] == "WATCH").sum()))
-            m4.metric("Average score", f"{table['Score'].mean():.1f}/10")
-            display_columns = [
-                "Symbol", "Price", "Score", "Signal", "Data Source", "Feed Status",
-                "Last Tick Time", "Last Trade Time", "Last Candle Time", "Tick Age", "Candle Age",
-                "Data Status", "Data Age", "RSI", "Volume Ratio", "Entry", "Stop Loss",
-                "Target 1", "Target 2", "Risk Reward", "Daily Confirmation"
-            ]
+            st.caption(f"Analyzed: {len(table)} · BUY SETUP: {(table['Signal'] == 'BUY SETUP').sum()} · WATCH: {(table['Signal'] == 'WATCH').sum()}")
+            display_columns = ["Symbol","Live LTP","Trade Age (s)","Price","Score","Signal","Analyzed At IST","RSI","Volume Ratio","Entry","Stop Loss","Target 1","Target 2","Risk Reward"]
             display_columns = [c for c in display_columns if c in shown.columns]
             st.dataframe(shown[display_columns], use_container_width=True, hide_index=True)
             st.download_button(
@@ -2446,9 +2451,10 @@ with tab_scan:
                 mime="text/csv", key="scanner_results_download"
             )
             result_map = {r["Symbol"]: r for r in results}
-            for _, row in shown.iterrows():
-                r = result_map[row["Symbol"]]
-                with st.expander(f"{r['Symbol']} · {r['Signal']} · {r['Score']}/10 · {money(r['Price'])}"):
+            if not shown.empty and st.checkbox("Show selected stock chart / AI", value=False, key="mp_show_scanner_chart"):
+                selected = st.selectbox("Stock detail", shown["Symbol"].tolist(), key="mp_scanner_detail")
+                r = result_map[selected]
+                with st.expander(f"{r['Symbol']} · {r['Signal']} · {r['Score']}/10", expanded=True):
                     render_result(r, f"scan_{r['Symbol']}")
                     with st.expander("Gemini chart + news analysis"):
                         if st.button("Generate AI report", key=f"scan_ai_{r['Symbol']}"):
@@ -2465,7 +2471,7 @@ with tab_scan:
                             st.markdown(saved_report)
         else:
             st.info("હજુ કોઈ શેરનું analysis ઉપલબ્ધ નથી.")
-        if st.session_state.scan_errors:
+        if st.session_state.scan_errors and st.checkbox("Show skipped stocks", value=False, key="mp_show_skips"):
             with st.expander(f"Skipped symbols ({len(st.session_state.scan_errors)})"):
                 st.dataframe(pd.DataFrame(st.session_state.scan_errors, columns=["Symbol", "Reason"]), use_container_width=True, hide_index=True)
         st.caption(f"Batch cursor: {st.session_state.scanner_cursor}/{len(symbols)} · Cycle: {st.session_state.scanner_cycle} · Auto Refresh: {'ON' if scanner_auto_refresh else 'OFF'} ({scanner_refresh_seconds}s) · Batch: {scanner_batch_size}")
@@ -2473,7 +2479,7 @@ with tab_scan:
     _scanner_fragment()
 
 # ----------------------------- SINGLE STOCK -----------------------
-with tab_single:
+if active_page == 'Single Stock + AI':
     st.subheader("Single-stock technical and AI analysis")
     col1, col2 = st.columns([2, 1])
     single_symbol = col1.text_input("Symbol without .NS / .BO", "RELIANCE", key="deep_symbol").strip().upper()
@@ -2552,7 +2558,7 @@ with tab_single:
             st.markdown(st.session_state.single_ai)
 
 # ----------------------------- V3 INTEGRATED ANALYSIS -----------------------------
-with tab_v3:
+if active_page == 'V3 Integrated Analysis':
     st.subheader("Integrated Technical + Fundamental + News + Sector Analysis")
     st.caption("આ મોડ્યુલ ઉપલબ્ધ RSS headlines/snippets અને provider financial statementsનું વિશ્લેષણ કરે છે. તે ઇન્ટરનેટ પરના દરેક સમાચાર અથવા Exchange-certified live feedની ખાતરી આપતું નથી.")
     v3_col1, v3_col2 = st.columns([2, 1])
@@ -2728,11 +2734,11 @@ with tab_v3:
             st.markdown(st.session_state.v3_report)
 
 # ----------------------------- V4 MASTER REPORT -------------------
-with tab_master:
+if active_page == 'V4 Master Report':
     st.subheader("MarketPilot V4 – All-in-One Stock Ranking & Recommendation Report")
     st.caption("એક જ કોમન સ્કોર: Technical 30 + Fundamental 25 + News 20 + Sector 15 + AI consistency/risk 10 = 100")
     st.info("પ્રથમ Market Scannerમાં પસંદ કરેલા universeના તમામ શેર scan કરો. ત્યારબાદ અહીં top technical candidatesનું Fundamental, News અને Sector enrichment થશે. Gemini call દરેક શેર માટે આપમેળે ચલાવવામાં આવતી નથી; AI component પારદર્શક rule-based cross-factor consistency છે.")
-    prior_master_scan = st.session_state.get("scan_results", [])
+    prior_master_scan = [r for r in st.session_state.get("scan_results", []) if str(r.get("Ticker","")).endswith(".NS" if exchange == "NSE" else ".BO") and r.get("Mode") == mode]
     if not prior_master_scan:
         st.warning("Master Report બનાવવા પહેલાં Market Scanner tabમાં Run scanner ચલાવો.")
     else:
@@ -2822,7 +2828,7 @@ with tab_master:
             st.caption("Score એ ઉપલબ્ધ componentનું weighted normalized score છે; Coverage બતાવે છે કે કુલ 100માંથી કેટલું weighted evidence ઉપલબ્ધ હતું. Coverage 70%થી ઓછું હોય તો BUY label રોકાય છે. EXIT REVIEW ફક્ત portfolioમાં ધરાવતા શેર માટે છે; અન્ય શેર માટે AVOID. Entry/SL/Targets ટેક્નિકલ અંદાજ છે, order instruction નથી.")
 
 # ----------------------------- SECTOR STRENGTH --------------------
-with tab_sector:
+if active_page == 'Sector Strength':
     st.subheader("Sector strength and relative momentum")
     st.caption("Selected universeના શેરોના સરેરાશ 1-month / 3-month returns અને market breadth પરથી sector ranking. આ official NSE sector index return નથી.")
     sector_limit = st.slider("Maximum stocks to evaluate (API load control)", 10, 100, 40, 10)
@@ -2842,7 +2848,7 @@ with tab_sector:
         st.info("Calculate sector strength to view the ranking. Sector classification depends on provider profile availability.")
 
 # ----------------------------- RISK CALCULATOR --------------------
-with tab_risk:
+if active_page == 'Risk Calculator':
     st.subheader("Position sizing with both risk and capital constraints")
     st.caption("Long cash-equity example only. Brokerage, taxes, slippage and liquidity impact are excluded.")
     a,b,c = st.columns(3)
@@ -2878,7 +2884,7 @@ with tab_risk:
                 )
 
 # ----------------------------- BACKTEST ---------------------------
-with tab_backtest:
+if active_page == 'Backtesting':
     st.subheader("Historical strategy backtest")
     st.warning("Backtest uses daily Zerodha historical OHLCV, enters at next session open, assumes stop is hit first if target and stop occur in the same candle, and excludes brokerage/taxes/slippage. Past performance does not predict future results.")
     bt_symbol = st.text_input("Stock symbol for backtest (without suffix)", "RELIANCE", key="bt_symbol").strip().upper()
@@ -2903,7 +2909,7 @@ with tab_backtest:
             st.download_button("Download backtest CSV", bt.drop(columns=["Win"]).to_csv(index=False).encode("utf-8"), file_name=f"{bt_symbol}_backtest.csv", mime="text/csv")
 
 # ----------------------------- TRADING JOURNAL --------------------
-with tab_journal:
+if active_page == 'Trading Journal':
     st.subheader("Trading journal")
     st.caption("Manual record keeping only; no broker orders are placed.")
     with st.form("journal_form"):
@@ -2938,7 +2944,7 @@ with tab_journal:
         st.download_button("Download journal CSV", journal.to_csv(index=False).encode("utf-8"), file_name="trading_journal.csv", mime="text/csv")
 
 # ----------------------------- GUIDE ------------------------------
-with tab_guide:
+if active_page == 'Guide & Setup':
     st.subheader("MarketPilot V4 – Feature coverage and operating notes")
     st.markdown("""
 **Implemented in MarketPilot V4**

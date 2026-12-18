@@ -1,4 +1,4 @@
-# MarketPilot V4 — Recovery & Background Health (17-12-2026)
+# MarketPilot V4 — Performance & Fresh Tick (18-12-2026)
 
 ## 1. Streamlit ImportError સુધારવા
 સ્ક્રીનશૉટમાં app.py line 29 પર `from quality import ... corroboration` નિષ્ફળ છે.
@@ -7,12 +7,12 @@
 બધા ZIP files એક જ releaseમાંથી copy કરો; ફક્ત app.py બદલશો નહીં.
 
 - GitHub repositoryના app.py સાથે kite_live.py, mp_v4_quality.py,
-  mp_v4_market.py, mp_v4_health.py, mp_v4_evidence.py, token_store.py,
+  mp_v4_market.py, mp_v4_freshness.py, mp_v4_evidence.py, token_store.py,
   official_sources.py, universe500.py, requirements.txt અને data/config copy કરો.
 - Existing secrets.toml, .env, બિનજાહેર token data, watchlist અને journal સાચવો;
   ખાલી templateથી existing data/bse500.csv, instrument_aliases.json કે filing_register.csv overwrite ન કરો.
 - GitHub માં commit અને Streamlit Manage app → Reboot. Live Data tabમાં
-  “Release: V4 Recovery 2026-12-17” જુઓ. Import error ફરી આવે તો Manage app logs
+  “Release: V4 Performance 2026-12-18” જુઓ. Import error ફરી આવે તો Manage app logs
   મોકલો; token/API secrets redact કરો.
 - Local preflight: `python verify_release.py`; unit tests:
   `python -m unittest discover -s tests -v`.
@@ -52,25 +52,28 @@ No redirects/anti-bot bypass; unsupported/paywalled/unavailable sources remain u
 Matching metadata or headlines do not establish factual truth. Verify against actual
 corporate filings and independent reliable sources before consequential decisions.
 
-## 5. API monitoring
-Streamlit: background thread automatically probes Kite REST profile every ~60s
-while app process runs, even without browser refresh. Report timestamp and age show
-when monitoring stopped; after 150s report marked MONITOR_STALE.
-Streamlit Community Cloud sleep cannot be disabled by this thread.
-
-24×7 VPS: copy private .env (KITE_API_KEY, KITE_API_SECRET,
-KITE_TOKEN_ENCRYPTION_KEY) securely; `docker compose up -d --build`.
-The compose health-monitor service is a separate restartable process, reads encrypted
-token from same volume, updates status file even without UI. The UI reads that report.
-For existing named data volume, copy existing public configuration files into it
-(e.g. `docker compose cp data/bse500.csv marketpilot:/app/data/bse500.csv` if
-the real CSV exists). Do not overwrite the encrypted token. Use private access only.
-Check `docker compose ps` and `docker compose logs health-monitor`.
-Kite user still completes daily authorization; worker cannot renew expired token itself.
-This is REST health, not a guarantee of 24x7 real market data or full background scanning.
+## 5. Performance / freshness
+API Health Background Monitor and separate Docker worker removed. Old VPS worker may still run
+as orphan; execute `docker compose down --remove-orphans` (do not use -v) then
+`docker compose up -d --build`. Streamlit: Reboot app after all release files copied.
+The manual Verify Access Token and actual WebSocket status are retained.
+Select only one section from sidebar; inactive pages run no UI or scanner work.
+Live quotes refresh 5s; automatic Common Score is opt-in (15s refresh, bounded batches).
+Scanner works only on Market Scanner page; default 10s refresh, 20 stocks maximum per batch.
+After approximately 3s the scanner yields between stocks; a single slow request can still take longer.
+Detailed quote CSV, scanner diagnostics, skipped stocks and one selected chart are optional.
+Daily historical candles cached 1 hour; intraday historical cache remains 180s.
+Market calendar cached per minute; actual receive and exchange times are checked against real time.
+0–60 seconds inclusive is fresh. Fresh quote and fresh actual traded price are separate.
+If trade >60s or unavailable, display fresh quote but block live price scoring; no invented trade.
+Candle validity checks the actual trade timestamp and matching minute bucket, not the bar start age.
+The scanner reacquires current ticks after network calls. Closed market/disconnected feeds are not live.
+Scores retain analysis timestamp; scanner Live LTP and last computed Price are separate.
+No Yahoo price fallback; NSE/BSE subscribed scope unchanged.
+Streamlit Community Cloud sleep behavior unchanged.
 
 ## 6. Validation
 The packaged tests check the new helper import, exact/ambiguous mapping, IST conversion,
 16-hour stale candle rejection, history chunking, missing dates, source metadata,
-nullable ranks and mocked REST reports. No real account, internet article, exchange,
+nullable ranks, 60-second boundary, previous-minute bars and hidden-page execution guards. No real account, internet article, exchange,
 Docker deployment or Streamlit runtime test was performed in this environment.

@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from typing import Any
 
 import pandas as pd
+from mp_v4_freshness import FRESH_SECONDS, CLOCK_SKEW_SECONDS, evaluate_tick, timestamp
 
 MAX_INSTRUMENTS_PER_SOCKET = 3000
 MAX_WEBSOCKET_CONNECTIONS = 3
@@ -75,6 +76,7 @@ class LiveTickerManager:
         self._message = ""
         self._started_at = None
         self._tokens: list[int] = []
+        self._token_set = set()
         self._candles: dict[int, list[dict[str, Any]]] = {}
         self._current_candles: dict[int, dict[str, Any]] = {}
         self._last_cumulative_volume: dict[int, int] = {}
@@ -96,6 +98,7 @@ class LiveTickerManager:
             self._current_candles.clear()
             self._last_cumulative_volume.clear()
             self._tokens = clean
+            self._token_set = set(clean)
             chunks = [clean[i:i + MAX_INSTRUMENTS_PER_SOCKET] for i in range(0, len(clean), MAX_INSTRUMENTS_PER_SOCKET)]
             self._tickers = []
 
@@ -103,17 +106,22 @@ class LiveTickerManager:
                 ticker = KiteTicker(api_key, access_token, reconnect=True, reconnect_max_tries=50, reconnect_max_delay=60)
 
                 def on_ticks(ws, ticks):
-                    now = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds")
+                    now = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
                     with self._lock:
                         if ws not in self._tickers:
                             return
                         for tick in ticks:
                             token = int(tick.get("instrument_token", 0))
-                            if token in self._tokens:
+                            if token in self._token_set:
                                 record = dict(tick)
                                 for key in ("exchange_timestamp", "last_trade_time"):
                                     record[key] = normalize_sdk_timestamp(record.get(key))
                                 record["received_at"] = now
+                                previous_tick = self._ticks.get(token, {})
+                                old_exchange = timestamp(previous_tick.get("exchange_timestamp"))
+                                new_exchange = timestamp(record.get("exchange_timestamp"))
+                                if old_exchange is not None and (new_exchange is None or new_exchange < old_exchange):
+                                    continue
                                 self._ticks[token] = record
                                 self._update_one_minute_candle(token, record)
                         self._status = "CONNECTED"
@@ -161,14 +169,16 @@ class LiveTickerManager:
 
     def _update_one_minute_candle(self, token: int, tick: dict[str, Any]):
         """Build 1-minute OHLCV bars from ticks; volume uses cumulative-volume deltas."""
-        stamp = tick.get("last_trade_time") or tick.get("exchange_timestamp") 
+        stamp = tick.get("last_trade_time") 
         if not isinstance(stamp, datetime):
+            return
+        if not evaluate_tick(tick, datetime.now(ZoneInfo("Asia/Kolkata")))["trade_fresh"]:
             return
         if stamp.tzinfo is None:
             stamp = normalize_sdk_timestamp(stamp)
         stamp = stamp.astimezone(ZoneInfo("Asia/Kolkata"))
         age = (datetime.now(ZoneInfo("Asia/Kolkata")) - stamp).total_seconds()
-        if not -5 <= age <= 60:
+        if not -CLOCK_SKEW_SECONDS <= age <= FRESH_SECONDS:
             return
         bucket = stamp.replace(second=0, microsecond=0)
         price = tick.get("last_price")
@@ -185,13 +195,13 @@ class LiveTickerManager:
             cumulative = int(cumulative) if cumulative is not None else None
         except (TypeError, ValueError):
             cumulative = None
+        current = self._current_candles.get(token)
+        if current is not None and bucket < current["Datetime"]:
+            return
         previous = self._last_cumulative_volume.get(token)
         delta = max(0, cumulative - previous) if cumulative is not None and previous is not None and cumulative >= previous else 0
         if cumulative is not None:
             self._last_cumulative_volume[token] = cumulative
-        current = self._current_candles.get(token)
-        if current is not None and bucket < current["Datetime"]:
-            return
         if current is None or current["Datetime"] != bucket:
             if current is not None:
                 self._candles.setdefault(token, []).append(current)
@@ -204,6 +214,18 @@ class LiveTickerManager:
             current["Low"] = min(current["Low"], price)
             current["Close"] = price
             current["Volume"] += delta
+
+    def tick_snapshot(self, token):
+        with self._lock:
+            return dict(self._ticks.get(int(token), {}))
+
+    def tick_and_candles(self, token):
+        with self._lock:
+            return self.tick_snapshot(token), self.candle_snapshot(token)
+
+    def candle_count(self, token):
+        with self._lock:
+            return len(self._candles.get(int(token), [])) + int(int(token) in self._current_candles)
 
     def candle_snapshot(self, token: int, include_current: bool = True) -> pd.DataFrame:
         with self._lock:
@@ -222,6 +244,7 @@ class LiveTickerManager:
             tickers = list(self._tickers)
             self._tickers = []
             self._tokens = []
+            self._token_set.clear()
             self._ticks.clear()
             self._candles.clear()
             self._current_candles.clear()
