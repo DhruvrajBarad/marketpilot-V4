@@ -1,2 +1,2 @@
-# MarketPilot V4 — Mode-wise Master Report + Buy Shortlist
-Read README_GU.md for setup, mode selection, the single Generate button, ATR-based indicative plans, CSV/Excel exports, historical snapshot rules, coverage statuses and limitations. Replace all project files from this edition (app.py remains the entry point). Keep secrets, token and encryption key private. No order placement. Actual Streamlit/Zerodha live-account testing is still required.
+# MarketPilot V4 — Automatic Live + Post Market
+Read README_GU.md for setup, market status, calendar overrides, cache persistence and verification. Replace all project files. Keep Secrets private; no order placement.

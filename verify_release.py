@@ -29,5 +29,8 @@ from mp_v4_oneclick import OneClickReport, build_universe, full_report
 from mp_v4_auto_analysis import AutoAnalysisController, AutoAnalysisRun
 from mp_v4_analysis_core import integrated_score_v3, master_score_v4
 from mp_v4_trade_report import levels, build_shortlist, historical_shortlist, make_excel
+from mp_v4_session import TradingCalendar
+from mp_v4_disk_cache import DiskCache
+from mp_v4_postmarket import PostMarketRun
 from mp_v4_auto_ui import render_master_report
 print("Helper imports: OK")

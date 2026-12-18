@@ -19,6 +19,8 @@ st.set_page_config(page_title="MarketPilot V4 | Live Master Report",page_icon="�
 try:
     from kite_live import LiveTickerManager,build_login_url,exchange_request_token,load_equity_instruments,make_kite
     from mp_v4_auto_analysis import AutoAnalysisController,normal_open
+    from mp_v4_session import TradingCalendar
+    from mp_v4_disk_cache import DiskCache
     from mp_v4_oneclick import OneClickReport,SetupError,read_bse_csv,normalized_members
     from mp_v4_auto_ui import render_master_report
     from mp_v4_market import read_aliases
@@ -54,7 +56,7 @@ def get_secret(name,default=""):
 
 @st.cache_resource
 def get_report_service():
-    return OneClickReport(LiveTickerManager(),AutoAnalysisController())
+    return OneClickReport(LiveTickerManager(),AutoAnalysisController(),cache=DiskCache(get_secret("MP_CACHE_DIR") or str(APP_DIR/"data"/"runtime_cache")),auto_transition=True)
 
 @st.cache_data(ttl=86400,show_spinner=False)
 def fetch_nse_members():
@@ -86,16 +88,11 @@ def worker_calendar():
     if url:
         try: calendar=configured_calendar(url)
         except Exception: pass
-    holidays={} if calendar else holiday_dates()
-    @lru_cache(maxsize=8)
-    def per_minute(now):
-        try:
-            state=session_state(now,calendar) if calendar else library_session(now)
-            if not calendar and now.date() in holidays:
-                state="UNVERIFIED" if "muhurat" in holidays[now.date()].lower() or state!="CLOSED" else "CLOSED"
-        except Exception: state="UNVERIFIED"
-        return normal_open(now) if state=="UNVERIFIED" else state=="OPEN"
-    return lambda now:per_minute(now.replace(second=0,microsecond=0))
+    local=APP_DIR/"data"/"exchange_calendar.csv"
+    if local.is_file():
+        try: calendar={**calendar,**parse_calendar(local.read_bytes())}
+        except Exception: pass
+    return TradingCalendar(calendar,holiday_dates())
 
 def save_uploaded_members(members):
     """Persist an explicit user-uploaded list; never manufacture constituent data."""
@@ -194,7 +191,7 @@ can_generate=bool(api_key and api_secret and encrypted_ready and (request_token 
 generate=controls.button(f"Generate V4 Report — {mode} · NSE 500 + BSE 500",type="primary",use_container_width=True,
                          disabled=not can_generate,key="mp_generate")
 current=service.controller.current()
-if stop_control.button("Stop Live",use_container_width=True,disabled=not bool(current and current.api_key==api_key and current.access==access),key="mp_stop"):
+if stop_control.button("Stop Report",use_container_width=True,disabled=not bool(current and current.api_key==api_key and current.access==access),key="mp_stop"):
     service.stop()
     st.session_state.pop("mp_excel_snapshot",None)
     st.rerun()
@@ -222,7 +219,7 @@ if generate:
                 try: save_uploaded_members(read_bse_csv(upload.getvalue()))
                 except OSError: st.warning("Uploaded BSE list is valid for this run but could not be saved on this server.")
             st.session_state.pop("mp_excel_snapshot",None)
-            st.success(f"Automatic report started: {len(universe.mapped)} / {len(universe.inventory)} instruments mapped. Waiting for fresh trades and analysis.")
+            st.success(f"Automatic report started: {len(universe.mapped)} / {len(universe.inventory)} instruments mapped. Automatic Live / Post Market analysis is in progress.")
     except SetupError as exc:
         st.error(str(exc))
     except Exception as exc:
@@ -231,7 +228,20 @@ elif not can_generate:
     st.info("Complete Zerodha Login and token encryption setup to enable report generation.")
 
 # One page; no navigation, tabs, separate scanner or manual research buttons.
-@st.fragment(run_every="5s")
+active=service.controller.current()
+def refresh_period(run):
+    if not run and service.config and service.config[:3]==(api_key,access,mode):return "30s"
+    if not run or not access or run.api_key!=api_key or run.access!=access or run.mode!=mode:
+        return None
+    if not getattr(run,"is_post",False): return "5s"
+    with run.lock:
+        settled=all(t in run.tech or t in run.history_errors for t in run.tokens) and all(
+            len(run.research.get(t,{}))==3 for t in run.tokens)
+    return "120s" if settled else "30s"
+refresh=refresh_period(active)
+@st.fragment(run_every=refresh)
 def live_report_fragment():
+    if refresh_period(service.controller.current())!=refresh:
+        st.rerun()
     render_master_report(service,api_key,st.session_state.get("kite_access_token",""),mode)
 live_report_fragment()

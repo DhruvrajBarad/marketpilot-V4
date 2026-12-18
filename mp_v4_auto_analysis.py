@@ -92,9 +92,9 @@ def score_row(tech,research,now,holding=False):
 class AutoAnalysisRun:
     """History warm-up, technical scoring, and bounded external research have separate workers."""
     def __init__(self,manager,api_key,access,subscribed,master,mode,calendar=normal_open,aliases=None,
-                 now_fn=clock,history_fn=fetch_historical_candles):
+                 now_fn=clock,history_fn=fetch_historical_candles,cache=None):
         self.manager=manager; self.api_key=api_key; self.access=access; self.mode=mode
-        self.open=calendar; self.now=now_fn; self.history_fn=history_fn
+        self.open=calendar; self.now=now_fn; self.history_fn=history_fn; self.cache=cache
         self.master=master.copy(); self.aliases=aliases or {}
         self.items={int(r["instrument_token"]):{"Exchange":str(r["exchange"]),"Symbol":str(r["tradingsymbol"]),
                       "Name":str(r.get("name") or r["tradingsymbol"])}
@@ -118,9 +118,23 @@ class AutoAnalysisRun:
         if self.stop_event.is_set(): raise RuntimeError("Analysis stopped")
         return clean_history(self.history_fn(self.api_key,self.access,int(token),days=days,interval=interval))
     def _daily(self,token,now):
+        # Use only finalized prior-session daily candles from the persistent cache.
+        session=self.open.completed(now) if hasattr(self.open,"completed") else None
+        ckey=None
+        if self.cache and session and session.day<now.date():
+            item=self.items.get(token,{})
+            identity=[int(token),item.get("Exchange","INDEX"),item.get("Symbol","INDEX")]
+            ckey=self.cache.history_key(self.api_key,identity,"day",session)
+            cached=self.cache.read_history(ckey)
+            if cached is not None:
+                cached=clean_history(cached)
+                cached=cached.loc[cached.index.date<=session.day]
+                if len(cached)>=60 and cached.index[-1].date()==session.day:return cached
         f=self._fetch(token,365,"day")
-        if f.empty: return f
-        return f.loc[f.index.date<now.date()]
+        if f.empty:return f
+        f=f.loc[f.index.date<now.date()]
+        if ckey and len(f)>=60 and f.index[-1].date()==session.day:self.cache.save_history(ckey,f)
+        return f
     def _read_index(self,ticker,period="6mo",interval="1d"):
         token,_=resolve_instrument(self.master,ticker,self.aliases)
         if token is None: return pd.DataFrame()
@@ -292,10 +306,12 @@ class AutoAnalysisRun:
             _,_,_,token,part=min(candidates)
             self.research_claimed.add(token)
             return token,part
+    def _research_ready(self,active,now,ticks):
+        return active and any(evaluate_tick(ticks.get(t),now)["trade_fresh"] for t in self.tokens)
     def _research_loop(self):
         while not self.stop_event.is_set():
             active,now,ticks=self._active()
-            if not active or not any(evaluate_tick(ticks.get(t),now)["trade_fresh"] for t in self.tokens):
+            if not self._research_ready(active,now,ticks):
                 self.stop_event.wait(2); continue
             chosen=self._select_research(now,ticks)
             if chosen is None:
@@ -409,17 +425,23 @@ class AutoAnalysisRun:
 class AutoAnalysisController:
     def __init__(self):
         self.lock=RLock(); self.run=None
-    def start(self,manager,key,access,subscribed,master,mode,calendar=normal_open,aliases=None):
+    def start(self,manager,key,access,subscribed,master,mode,calendar=normal_open,aliases=None,post=False,cache=None,now_fn=clock):
         with self.lock:
             old=self.run
             if old: old.stop()
-            new=AutoAnalysisRun(manager,key,access,subscribed,master,mode,calendar,aliases)
+            if post:
+                from mp_v4_postmarket import PostMarketRun
+                new=PostMarketRun(manager,key,access,subscribed,master,mode,calendar,aliases,now_fn=now_fn,cache=cache)
+            else:
+                new=AutoAnalysisRun(manager,key,access,subscribed,master,mode,calendar,aliases,now_fn=now_fn,cache=cache)
             # Research is mode-independent; preserve valid caches on Swing/Intraday switches
             # only for the same authenticated session and subscribed tokens.
             if old and old.access==access and old.api_key==key:
                 with old.lock:
-                    new.history={t:h for t,h in old.history.items() if t in new.items}
-                    new.research={t:dict(v) for t,v in old.research.items() if t in new.items}
+                    if type(new)==type(old) and not post:
+                        new.history={t:h for t,h in old.history.items() if t in new.items}
+                    new.research={t:{p:e for p,e in v.items() if p!="sector" or type(new)==type(old) and not post}
+                                  for t,v in old.research.items() if t in new.items and old.items.get(t)==new.items.get(t)}
                     new.archive={t:dict(v) for t,v in old.archive.items() if t in new.items}
             self.run=new
             self.run.start()

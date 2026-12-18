@@ -1,8 +1,9 @@
 """One-click fixed-universe launch and complete constituent report; no Streamlit dependency."""
 from __future__ import annotations
 from dataclasses import dataclass
-from threading import RLock
-from datetime import datetime
+from threading import RLock, Event, Thread
+from datetime import datetime, timedelta
+from mp_v4_session import session_for
 from itertools import zip_longest
 from zoneinfo import ZoneInfo
 import pandas as pd
@@ -86,7 +87,7 @@ def build_universe(master,nse_members,bse_members):
     frame=pd.DataFrame(interleaved,columns=m.columns)
     return Universe(frame,inventory)
 
-def full_report(inventory,scored,mode=None):
+def full_report(inventory,scored,mode=None,post=False):
     """Join only subscribed token results, retaining every constituent and explicit unavailable states."""
     inv=inventory.copy()
     if inv.empty: return inv
@@ -119,8 +120,17 @@ def full_report(inventory,scored,mode=None):
     # The primary report is strict: an old quote is retained only as diagnostic
     # evidence, never as the live LTP. Incomplete components remain visible but
     # a final V4 score and recommendation require a live, fully ranked row.
-    result["Last received LTP"]=result["LTP"]
-    live=result["Feed Status"].eq("LIVE") & result.Token.notna()
+    result["Last received LTP"]=result["LTP"] if not post else pd.NA
+    live=result["Feed Status"].eq("HISTORICAL" if post else "LIVE") & result.Token.notna()
+    if post:
+        if {"Trading Date","Last Candle Time","Report Type"}.issubset(result.columns):
+            candle_date=pd.to_datetime(result["Last Candle Time"],errors="coerce",utc=True).dt.tz_convert(IST).dt.strftime("%Y-%m-%d")
+            live=live & result["Report Type"].eq("POST MARKET") & candle_date.eq(result["Trading Date"])
+        else:
+            live=live & False
+        result["Report Type"]="POST MARKET"
+    else:
+        result["Report Type"]="LIVE"
     result.loc[~live,"LTP"]=pd.NA
     result.loc[~live | ~result["Analysis Status"].eq("COMPLETE"),"Rank"]=pd.NA
     incomplete=result["Rank"].isna()
@@ -134,11 +144,80 @@ def full_report(inventory,scored,mode=None):
 
 class OneClickReport:
     """Lifecycle coordinator. Same live session/selection is idempotent; no redundant sockets."""
-    def __init__(self,manager,controller):
+    def __init__(self,manager,controller,cache=None,auto_transition=False,now_fn=None):
         self.manager=manager; self.controller=controller
         self.lock=RLock()
         self.universe=None; self.sources={}; self.started_at=None
         self.last_shortlist=None; self.snapshot_key=None
+        self.cache=cache; self.auto_transition=auto_transition
+        self.now_fn=now_fn or (lambda:datetime.now(IST))
+        self.config=None; self.scheduler_stop=Event(); self.scheduler=None
+        self.saved_at=None; self.saved_identity=None; self.saved_revision=None
+        self.transition_error=None; self.retry_at=None
+    def _ensure_scheduler(self):
+        if not self.auto_transition or self.scheduler and self.scheduler.is_alive(): return
+        self.scheduler_stop=Event()
+        stop=self.scheduler_stop
+        def loop():
+            while not stop.wait(15):
+                try:
+                    with self.lock:
+                        self._transition()
+                        self._checkpoint_post()
+                except Exception:
+                    # Retry next clock check; never promote a historical report to live.
+                    pass
+        self.scheduler=Thread(target=loop,name="MarketPilot-session-clock",daemon=True)
+        self.scheduler.start()
+    def _checkpoint_post(self):
+        # Local snapshot only; no API health polling or provider requests here.
+        run=self.controller.current()
+        if not self.cache or not run or not getattr(run,"is_post",False) or self.universe is None:return
+        now=run.now()
+        if self.saved_at and self.saved_identity and self.saved_identity[0]==id(run) and (now-self.saved_at).total_seconds()<60:return
+        with run.lock:
+            if not run.tech or self.saved_revision==(id(run),run.revision):return
+        frame=self._frame(run,())
+        if frame.Rank.notna().any():
+            self._save_snapshot(run,frame,build_shortlist(frame,run.mode,now,post=True),now)
+    def _save_snapshot(self,run,frame,shortlist,now):
+        if self.cache.save_report(run.api_key,run.mode,frame,shortlist):
+            self.saved_at=now
+            self.saved_revision=(id(run),getattr(run,"revision",None))
+            self.saved_identity=(id(run),run.mode,bool(getattr(run,"is_post",False)),int(frame.Rank.notna().sum()))
+    def _frame(self,run,holdings):
+        post=bool(getattr(run,"is_post",False))
+        frame=full_report(self.universe.inventory,run.report(holdings),run.mode,post=post)
+        now=run.now()
+        frame["Report IST"]=now.isoformat(timespec="seconds")
+        if post and run.session:
+            frame["Trading Date"]=str(run.session.day)
+            frame["Session End IST"]=run.session.end.isoformat()
+            frame["Calendar Source"]=run.session.source
+        elif not post:
+            frame["Trading Date"]=now.date().isoformat()
+        return frame
+    def _transition(self):
+        if not self.config or self.universe is None: return
+        key,access,mode,master,calendar,aliases=self.config
+        now=self.now_fn(); post=not calendar(now)
+        prior=self.controller.current()
+        session=session_for(calendar,now) if post else None
+        if prior and not prior.stop_event.is_set() and bool(getattr(prior,"is_post",False))==post and (not post or prior.session==session):
+            return
+        if self.retry_at and now<self.retry_at:return
+        try:
+            if prior: prior.stop()
+            self.manager.stop()
+            if not post:
+                self.manager.start(key,access,self.universe.mapped.instrument_token.astype(int).tolist())
+            self.controller.start(self.manager,key,access,self.universe.mapped,master,mode,calendar,aliases,post=post,cache=self.cache,now_fn=self.now_fn)
+            self.last_shortlist=None; self.snapshot_key=None
+            self.started_at=now;self.transition_error=None;self.retry_at=None
+        except Exception as exc:
+            self.controller.stop();self.manager.stop()
+            self.transition_error="Automatic session switch failed ("+type(exc).__name__+"). Check daily Zerodha authorisation or click Generate again. Retrying in 2 minutes."
+            self.retry_at=now+timedelta(minutes=2)
     def generate(self,key,access,mode,load_master,load_nse,load_bse,calendar_factory,aliases=None):
         if not key or not access: raise SetupError("Complete Zerodha Login before generating the report.")
         if mode not in {"Swing","Intraday"}: raise SetupError("Choose Swing or Intraday.")
@@ -152,41 +231,50 @@ class OneClickReport:
             tokens=universe.mapped.instrument_token.astype(int).tolist()
             if not tokens: raise SetupError("None of the constituent instruments matched the Zerodha master.")
             if len(tokens)>1001: raise SetupError("Unexpected universe size; check constituent mapping.")
+            calendar=calendar_factory()
+            now=self.now_fn(); post=not calendar(now)
             prior=self.controller.current()
             state,_,_,active_tokens=self.manager.snapshot()
             same_session=bool(prior and prior.api_key==key and prior.access==access)
             same_socket=same_session and state in ACTIVE_SOCKET_STATES and set(active_tokens)==set(tokens)
-            same_symbols=bool(same_socket and all(prior.items.get(int(r.instrument_token),{}).get("Symbol")==r.tradingsymbol and prior.items.get(int(r.instrument_token),{}).get("Exchange")==r.exchange for r in universe.mapped.itertuples()))
+            same_post=bool(post and same_session and getattr(prior,"is_post",False) and prior.session==session_for(calendar,now))
+            same_symbols=bool((same_post or (not post and same_socket)) and len(prior.items)==len(tokens) and all(prior.items.get(int(r.instrument_token),{}).get("Symbol")==r.tradingsymbol and prior.items.get(int(r.instrument_token),{}).get("Exchange")==r.exchange for r in universe.mapped.itertuples()))
             if same_symbols and prior.mode==mode and not prior.stop_event.is_set():
                 if self.universe is None or not self.universe.inventory.equals(universe.inventory):
                     self.last_shortlist=None; self.snapshot_key=None
                 self.universe=universe
+                self.config=(key,access,mode,master,calendar,aliases)
                 self.sources={"NSE":"Nifty Indices constituent CSV","BSE":source}
+                self._ensure_scheduler()
                 return universe
             self.last_shortlist=None; self.snapshot_key=None
-            calendar=calendar_factory()
             try:
-                if not same_socket:
+                if post or not same_socket:
                     if prior: prior.stop()
                     self.manager.stop()
-                    self.manager.start(key,access,tokens)
-                self.controller.start(self.manager,key,access,universe.mapped,master,mode,calendar,aliases)
+                    if not post: self.manager.start(key,access,tokens)
+                self.controller.start(self.manager,key,access,universe.mapped,master,mode,calendar,aliases,post=post,cache=self.cache,now_fn=self.now_fn)
             except Exception:
                 self.controller.stop(); self.manager.stop()
-                self.universe=None; self.sources={}; self.started_at=None
+                self.universe=None; self.sources={}; self.started_at=None; self.config=None
                 raise
             self.universe=universe
             self.sources={"NSE":"Nifty Indices constituent CSV","BSE":source}
-            self.started_at=datetime.now(IST)
+            self.started_at=now
+            self.config=(key,access,mode,master,calendar,aliases)
+            self.transition_error=None; self.retry_at=None
+            self._ensure_scheduler()
             return universe
     def current(self,key,access,holdings=(),mode=None):
         with self.lock:
+            if self.config and self.config[0:2]==(key,access):
+                self._transition()
             run=self.controller.current()
             if run is None or self.universe is None or not key or not access or run.api_key!=key or run.access!=access:
                 return None,None,{},None
             if mode is not None and run.mode!=mode:
                 return None,None,{},None
-            frame=full_report(self.universe.inventory,run.report(holdings),run.mode)
+            frame=self._frame(run,holdings)
             return run,frame,dict(self.sources),self.started_at
     def shortlist(self,key,access,mode,frame,run,holdings=()):
         with self.lock:
@@ -194,7 +282,14 @@ class OneClickReport:
             if current is not run or current is None or current.api_key!=key or current.access!=access or current.mode!=mode:
                 return build_shortlist(None,mode,datetime.now(IST))
             now=run.now()
-            live=build_shortlist(frame,mode,now)
+            post=bool(getattr(run,"is_post",False))
+            live=build_shortlist(frame,mode,now,post=post)
+            if self.cache and not holdings and frame is not None and frame.Rank.notna().any():
+                identity=(id(run),mode,post,int(frame.Rank.notna().sum()))
+                # Checkpoint only meaningful ranked reports; report time and snapshot labels are explicit.
+                if self.saved_at is None or self.saved_identity is None or identity[:3]!=self.saved_identity[:3] or (now-self.saved_at).total_seconds()>=60:
+                    self._save_snapshot(run,frame,live,now)
+            if post: return live
             identity=(id(run),mode,tuple(sorted(holdings)))
             if self.snapshot_key!=identity:
                 self.last_shortlist=None; self.snapshot_key=identity
@@ -209,6 +304,7 @@ class OneClickReport:
             return live
     def stop(self):
         with self.lock:
+            self.scheduler_stop.set(); self.scheduler=None; self.config=None; self.transition_error=None; self.retry_at=None
             self.controller.stop()
             self.manager.stop()
             self.universe=None; self.sources={}; self.started_at=None

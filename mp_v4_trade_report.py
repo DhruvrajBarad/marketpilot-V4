@@ -11,7 +11,7 @@ MODES={"Intraday":(1.0,1.5),"Swing":(1.5,2.0)}
 BUY_ACTIONS={"STRONG BUY","BUY WATCH"}
 SHORTLIST_COLUMNS=[
     "Exchange","Symbol","LTP","Recommendation","Buy Price","Target Price 1","Target Price 2",
-    "Stop Loss 1","Stop Loss 2","LTP Type","Last Trade IST","Report IST","Mode","V4 Score /100",
+    "Stop Loss 1","Stop Loss 2","LTP Type","Trading Date","Session End IST","Last Trade IST","Report IST","Mode","V4 Score /100",
     "Risk / Share (SL2)","R:R T1","R:R T2","Plan Status",
 ]
 
@@ -68,24 +68,29 @@ def plan_for_row(row):
             "Risk / Share (SL2)":risk,"R:R T1":round((t1-e)/risk,2),"R:R T2":round((t2-e)/risk,2),
             "Plan Status":status}
 
-def build_shortlist(frame,mode,now):
+def build_shortlist(frame,mode,now,post=False):
     """Only current, fully ranked, exact V4 BUY classifications for the selected mode."""
     if mode not in MODES: raise ValueError("Invalid analysis mode")
     wanted={"Rank","Mode","Feed Status","Analysis Status","Recommendation","Exchange","Symbol","LTP","Common Score /100"}
     if frame is None or frame.empty or not wanted.issubset(frame.columns):
         return pd.DataFrame(columns=SHORTLIST_COLUMNS)
-    mask=(frame["Mode"].eq(mode)&frame["Feed Status"].eq("LIVE")&frame["Analysis Status"].eq("COMPLETE")&
+    mask=(frame["Mode"].eq(mode)&frame["Feed Status"].eq("HISTORICAL" if post else "LIVE")&frame["Analysis Status"].eq("COMPLETE")&
           frame.Rank.notna()&frame["Recommendation"].isin(BUY_ACTIONS))
     candidates=frame.loc[mask].sort_values("Rank",kind="stable")
     rows=[]
     for row in candidates.to_dict("records"):
         ltp=number(row.get("LTP")); score=number(row.get("Common Score /100"))
         if ltp is None or ltp<=0 or score is None or not 0<=score<=100: continue
-        if not all(within_window(age_seconds(now,row.get(name))) for name in ("Last Trade Time","Last Tick Time","Receive Time")): continue
+        if not post and not all(within_window(age_seconds(now,row.get(name))) for name in ("Last Trade Time","Last Tick Time","Receive Time")): continue
+        if post and (row.get("Report Type")!="POST MARKET" or not row.get("Trading Date") or not row.get("Session End IST")): continue
+        plan=plan_for_row(row)
+        if post and plan.get("Buy Price") is not None:
+            plan["Plan Status"]="POST MARKET WATCHLIST — revalidate next session"
         rows.append({"Exchange":row["Exchange"],"Symbol":row["Symbol"],"LTP":ltp,
-                     "Recommendation":row["Recommendation"],"Mode":mode,"LTP Type":"LIVE",
+                     "Recommendation":row["Recommendation"],"Mode":mode,"LTP Type":"LAST CLOSE" if post else "LIVE",
+                     "Trading Date":row.get("Trading Date") if post else now.date().isoformat(),"Session End IST":row.get("Session End IST") if post else "",
                      "Last Trade IST":ist_string(row.get("Last Trade Time")),"Report IST":ist_string(now),
-                     "V4 Score /100":score,**plan_for_row(row)})
+                     "V4 Score /100":score,**plan})
     return pd.DataFrame(rows,columns=SHORTLIST_COLUMNS)
 
 def historical_shortlist(frame):
