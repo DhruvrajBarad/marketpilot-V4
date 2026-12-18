@@ -1,0 +1,431 @@
+"""Single automatic live analysis pipeline. Independent of Streamlit's render thread."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from threading import Event, RLock, Thread
+from zoneinfo import ZoneInfo
+import time
+import numpy as np
+import pandas as pd
+from mp_v4_freshness import evaluate_tick, candle_matches_fresh_trade, timestamp, within_window, age_seconds
+from mp_v4_market import resolve_instrument
+from kite_live import fetch_historical_candles
+import mp_v4_analysis_core as core
+
+IST = ZoneInfo("Asia/Kolkata")
+OHLCV = ["Open","High","Low","Close","Volume"]
+PARTS = ("fundamental","news","sector")
+TTL = {"fundamental":21600,"news":1800,"sector":3600}
+RETRY = 300
+PENDING_FUND = {"Available":False,"Score":None,"Coverage":0}
+PENDING_NEWS = {"Available":False,"Score":None,"Confidence":0,"Label":"PENDING"}
+PENDING_SECTOR = {"Available":False,"Score":None,"Sector":"Unknown"}
+
+def clock():
+    return datetime.now(IST)
+
+def normal_open(now):
+    return now.weekday()<5 and (9,15)<=(now.hour,now.minute)<(15,30)
+
+def clean_history(raw):
+    if raw is None or raw.empty or not set(OHLCV).issubset(raw.columns):
+        return pd.DataFrame(columns=OHLCV)
+    f=raw[OHLCV].apply(pd.to_numeric,errors="coerce").copy()
+    ix=pd.DatetimeIndex(f.index)
+    f.index=ix.tz_localize(IST) if ix.tz is None else ix.tz_convert(IST)
+    f=f.loc[~f.index.duplicated(keep="last")].sort_index()
+    return f.loc[np.isfinite(f).all(axis=1)&(f[OHLCV[:4]]>0).all(axis=1)&(f.Volume>=0)
+                 &(f.High>=f[["Open","Low","Close"]].max(axis=1))&(f.Low<=f[["Open","High","Close"]].min(axis=1))]
+
+def make_daily(tick, now):
+    ohlc=tick.get("ohlc") or {}
+    try:
+        o,h,l,c,v=(float(ohlc["open"]),float(ohlc["high"]),float(ohlc["low"]),
+                   float(tick["last_price"]),float(tick["volume_traded"]))
+        if not np.isfinite([o,h,l,c,v]).all() or min(o,h,l,c)<=0 or v<0 or h<max(o,l) or l>o:
+            return pd.DataFrame(columns=OHLCV)
+    except (KeyError,TypeError,ValueError):
+        return pd.DataFrame(columns=OHLCV)
+    return pd.DataFrame([[o,max(h,c),min(l,c),c,v]],columns=OHLCV,index=[pd.Timestamp(now).normalize()])
+
+def merge_intraday(hist,live,now):
+    """Use completed historical 15m bars; current 15m is built only from actual WS trades."""
+    if live.empty: return live
+    live=clean_history(live)
+    prior=hist.loc[hist.index+pd.Timedelta(minutes=15)<=pd.Timestamp(now)]
+    bars=live.resample("15min",label="left",closed="left").agg(
+        {"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna(subset=OHLCV)
+    # Completed history wins for overlap; live bars fill later periods.
+    return pd.concat([bars,prior]).sort_index(kind="stable").loc[lambda x:~x.index.duplicated(keep="last")].tail(400)
+
+def research_at(research,now):
+    values={}; states={}
+    for part,default in zip(PARTS,(PENDING_FUND,PENDING_NEWS,PENDING_SECTOR)):
+        entry=research.get(part)
+        valid=bool(entry and entry.get("value") is not None and now<entry["expires"])
+        values[part]=entry["value"] if valid else default
+        states[part]="READY" if valid and entry["value"].get("Available") and entry["value"].get("Score") is not None else ("UNAVAILABLE" if entry else "PENDING")
+        if entry and now>=entry["expires"]: states[part]="REFRESH PENDING"
+    return values,states
+
+def score_row(tech,research,now,holding=False):
+    vals,states=research_at(research,now)
+    f,n,s=(vals[p] for p in PARTS)
+    v3=core.integrated_score_v3(tech,f,n,s)
+    v4=core.master_score_v4(tech,f,n,s,holding)
+    full=all(states[p]=="READY" for p in PARTS) and v4["Coverage"]>=70 and v3["Coverage"]>=80
+    return {"Technical /10":tech.get("Score"),"V3 Integrated /100":v3["Score"],"V3 Coverage %":v3["Coverage"],
+            "V3 Signal":v3["Signal"],"Fundamental /10":f.get("Score"),"Fundamental Coverage %":f.get("Coverage"),
+            "News /10":n.get("Score"),"News Sentiment":n.get("Label"),"News Confidence %":n.get("Confidence"),
+            "Sector /10":s.get("Score"),"Sector":s.get("Sector"),"AI Consistency /10":v4["AI"]["Score"],
+            "Common Score /100":v4["Score"],"Data Coverage %":v4["Coverage"],
+            "Recommendation":v4["Action"] if full else "HOLD – DATA INCOMPLETE" if holding else "AVOID – DATA INCOMPLETE",
+            "Research Status":"READY" if full else "PARTIAL / PENDING",
+            "Fundamental Status":states["fundamental"],"News Status":states["news"],"Sector Status":states["sector"],
+            "Fundamental source":f.get("Data Source","Unavailable"),
+            "Fundamental retrieved":f.get("Retrieved UTC"),"Reporting period":f.get("Statement Period"),
+            "Provider update time":f.get("Provider Updated Time"),"News method":n.get("Method"),
+            "News latest publication":n.get("Latest Publication"),"News sources":n.get("Sources"),
+            "Sector method":s.get("Method"),"AI notes":"; ".join(v4["AI"]["Notes"]),
+            "Research scored at":now.isoformat(timespec="seconds"),"_rankable":full}
+
+class AutoAnalysisRun:
+    """History warm-up, technical scoring, and bounded external research have separate workers."""
+    def __init__(self,manager,api_key,access,subscribed,master,mode,calendar=normal_open,aliases=None,
+                 now_fn=clock,history_fn=fetch_historical_candles):
+        self.manager=manager; self.api_key=api_key; self.access=access; self.mode=mode
+        self.open=calendar; self.now=now_fn; self.history_fn=history_fn
+        self.master=master.copy(); self.aliases=aliases or {}
+        self.items={int(r["instrument_token"]):{"Exchange":str(r["exchange"]),"Symbol":str(r["tradingsymbol"]),
+                      "Name":str(r.get("name") or r["tradingsymbol"])}
+                    for r in subscribed.to_dict("records")}
+        self.tokens=list(self.items)
+        self.lock=RLock(); self.index_lock=RLock(); self.stop_event=Event(); self.threads=[]
+        self.history={}; self.history_retry={}; self.history_errors={}; self.index_history={}
+        self.tech={}; self.tech_errors={}; self.research={}; self.research_claimed=set(); self.research_errors={}
+        self.rows={}; self.archive={}; self.broad={}; self.broad_day=None; self._running_since=self.now()
+    def start(self):
+        for name,fn in (("history",self._history_loop),("technical",self._technical_loop),
+                        ("research-1",self._research_loop),("research-2",self._research_loop)):
+            t=Thread(target=fn,name="MarketPilot-"+name,daemon=True); self.threads.append(t); t.start()
+    def stop(self):
+        self.stop_event.set()
+    def _active(self):
+        status,_,ticks,tokens=self.manager.snapshot()
+        now=self.now()
+        return bool(not self.stop_event.is_set() and status=="CONNECTED" and self.open(now) and tokens),now,ticks
+    def _fetch(self,token,days,interval):
+        if self.stop_event.is_set(): raise RuntimeError("Analysis stopped")
+        return clean_history(self.history_fn(self.api_key,self.access,int(token),days=days,interval=interval))
+    def _daily(self,token,now):
+        f=self._fetch(token,365,"day")
+        if f.empty: return f
+        return f.loc[f.index.date<now.date()]
+    def _read_index(self,ticker,period="6mo",interval="1d"):
+        token,_=resolve_instrument(self.master,ticker,self.aliases)
+        if token is None: return pd.DataFrame()
+        now=self.now(); key=(token,now.date())
+        # Shared benchmark requests are coalesced; failures are also cached briefly.
+        with self.index_lock:
+            cached=self.index_history.get(key)
+            if cached is not None and now<cached[1]: return cached[0]
+            try: f=self._daily(token,now)
+            except Exception: f=pd.DataFrame()
+            self.index_history[key]=(f,now+timedelta(seconds=3600 if not f.empty else RETRY))
+            return f
+    def _broad_for_day(self,now):
+        if self.broad_day==now.date(): return
+        with self.lock: self.broad={}
+        for ex,ticker in (("NSE","^NSEI"),("BSE","^BSESN")):
+            try:
+                f=self._read_index(ticker)
+                c=f.Close
+                if len(c)<55: continue
+                trend="BULLISH" if c.iloc[-1]>c.ewm(span=20,adjust=False).mean().iloc[-1]>c.ewm(span=50,adjust=False).mean().iloc[-1] else "NOT BULLISH"
+                with self.lock: self.broad[ex]=trend
+            except Exception:
+                with self.lock: self.broad[ex]="UNKNOWN"
+        self.broad_day=now.date()
+    def _history_loop(self):
+        cursor=0
+        while not self.stop_event.is_set():
+            active,now,ticks=self._active()
+            if not active:
+                self.stop_event.wait(1); continue
+            if not any(evaluate_tick(ticks.get(t),now)["trade_fresh"] for t in self.tokens):
+                self.stop_event.wait(1); continue
+            self._broad_for_day(now)
+            found=False
+            for _ in self.tokens:
+                if self.stop_event.is_set(): return
+                token=self.tokens[cursor%len(self.tokens)]; cursor+=1
+                with self.lock:
+                    old=self.history.get(token); retry=self.history_retry.get(token)
+                if old and old["day"]==now.date() and (self.mode=="Swing" or len(old["intraday"])>=60): continue
+                if retry and now<retry: continue
+                # Once the live universe has a fresh trade, warm every mapped
+                # constituent; a quiet stock is not forgotten, but never ranked
+                # before its own fresh live trade.
+                found=True
+                try:
+                    daily=old["daily"] if old and old["day"]==now.date() else self._daily(token,now)
+                    if len(daily)<60: raise ValueError("Daily warm-up requires 60 completed candles")
+                    intraday=pd.DataFrame()
+                    if self.mode=="Intraday":
+                        requested_at=self.now()
+                        intraday=self._fetch(token,14,"15minute")
+                        intraday=intraday.loc[intraday.index+pd.Timedelta(minutes=15)<=pd.Timestamp(requested_at)]
+                        if len(intraday)<60: raise ValueError("Intraday warm-up requires 60 completed candles")
+                    if self.stop_event.is_set(): return
+                    with self.lock:
+                        self.history[token]={"day":now.date(),"daily":daily,"intraday":intraday}
+                        self.history_errors.pop(token,None); self.history_retry.pop(token,None)
+                except Exception as exc:
+                    with self.lock:
+                        self.history_errors[token]=f"{type(exc).__name__}: {exc}"[:150]
+                        self.history_retry[token]=self.now()+timedelta(seconds=RETRY)
+                break
+            if not found: self.stop_event.wait(2)
+    def _publish(self,token,now):
+        tech=self.tech.get(token)
+        if tech and tech.get("Score") is not None:
+            row=score_row(tech,self.research.get(token,{}),now)
+            self.rows[token]=row
+            if self.mode=="Swing" and row["_rankable"] and within_window(age_seconds(now,tech.get("Score trade time"))):
+                tick=self.manager.tick_snapshot(token)
+                if self.manager.snapshot()[0]=="CONNECTED" and evaluate_tick(tick,now,self.open(now))["trade_fresh"]:
+                    item=self.items[token]
+                    self.archive[token]={"ticker":item["Symbol"]+(".NS" if item["Exchange"]=="NSE" else ".BO"),
+                        "available_at":row["Research scored at"],"common_score":row["Common Score /100"],
+                        "coverage":row["Data Coverage %"],"source":"MarketPilot V4 Automatic Master · Swing"}
+    def _technical_loop(self):
+        while not self.stop_event.is_set():
+            active,now,ticks=self._active()
+            if not active:
+                self.stop_event.wait(1); continue
+            # All warmed subscribed instruments in round-robin, independent of external research.
+            for token in self.tokens:
+                if self.stop_event.is_set(): return
+                try: self._technical_one(token)
+                except Exception as exc:
+                    with self.lock: self.tech_errors[token]=f"{type(exc).__name__}: {exc}"[:150]
+            self.stop_event.wait(1)
+    def _technical_one(self,token):
+        now=self.now()
+        if not self.open(now): return
+        tick=self.manager.tick_snapshot(token)
+        if not evaluate_tick(tick,now)["trade_fresh"]: return
+        with self.lock:
+            h=self.history.get(token); old=self.tech.get(token); broad=self.broad.get(self.items[token]["Exchange"],"UNKNOWN")
+        if not h or h["day"]!=now.date() or (self.mode=="Intraday" and len(h["intraday"])<60): return
+        if self.mode=="Swing":
+            ohlc=tick.get("ohlc") or {}
+            # Fast path: quote heartbeats (or identically priced trades without changed
+            # session OHLCV) do not construct frames or rerun indicators.
+            input_key=(now.date(),ohlc.get("open"),ohlc.get("high"),ohlc.get("low"),
+                       tick.get("last_price"),tick.get("volume_traded"),broad)
+            if old and old.get("_input_key")==input_key:
+                with self.lock:
+                    old["Score trade time"]=timestamp(tick["last_trade_time"])
+                    self.tech_errors.pop(token,None)
+                return
+            live=make_daily(tick,now)
+            if live.empty:
+                with self.lock: self.tech_errors[token]="NO_CANDLE: fresh daily OHLC/volume unavailable"
+                return
+            raw=pd.concat([h["daily"],live]); candle=live.index[-1]; live_stamp=timestamp(tick["last_trade_time"])
+        else:
+            input_key=None
+            tick,live=self.manager.tick_and_candles(token); now=self.now()
+            if live.empty or not candle_matches_fresh_trade(live.index[-1],tick,now,self.open(now)):
+                with self.lock: self.tech_errors[token]="NO_CANDLE: current trade minute unavailable"
+                return
+            raw=merge_intraday(h["intraday"],live,now); candle=raw.index[-1]; live_stamp=timestamp(tick["last_trade_time"])
+        # Signature includes bar contents and broad confirmation; quote heartbeats alone don't recalculate.
+        row=raw.iloc[-1]
+        signature=(str(candle),*(float(row[c]) for c in OHLCV),broad)
+        if self.mode=="Intraday":
+            signature+=(str(live.index[-1]),float(live.iloc[-1]["Volume"]),)
+        if old and old.get("_signature")==signature:
+            # Same price/candle evidence and same calculation, but a new validated trade can refresh its age.
+            with self.lock:
+                old["Score trade time"]=live_stamp
+                self.tech_errors.pop(token,None)
+            return
+        item=self.items[token]
+        tech,err=core.analyze_stock(item["Symbol"],item["Exchange"],"1y" if self.mode=="Swing" else "14d",
+                       "1d" if self.mode=="Swing" else "15m",self.mode,broad,raw_override=raw,
+                       daily_override=h["daily"],now_fn=self.now,open_fn=self.open,include_chart=False)
+        # Re-validate the actual analyzed input after calculation.
+        finish=self.now()
+        if self.stop_event.is_set() or not evaluate_tick(tick,finish,self.open(finish))["trade_fresh"]: return
+        with self.lock:
+            if tech is None:
+                self.tech_errors[token]=str(err)[:150]; return
+            tech.pop("Chart",None)
+            tech.update({"_signature":signature,"_input_key":input_key,"Score trade time":live_stamp,"Candle time":candle,
+                         "Analyzed At IST":finish.isoformat(timespec="seconds")})
+            self.tech[token]=tech; self.tech_errors.pop(token,None)
+            self._publish(token,finish)
+    def _due_part(self,token,now):
+        entries=self.research.get(token,{})
+        for part in PARTS:
+            if part not in entries: return part
+        due=[p for p in PARTS if now>=entries[p]["expires"]]
+        return min(due,key=lambda p:entries[p]["expires"]) if due else None
+    def _select_research(self,now,ticks):
+        with self.lock:
+            candidates=[]
+            for position,token in enumerate(self.tokens):
+                if token in self.research_claimed: continue
+                part=self._due_part(token,now)
+                if part:
+                    # Fundamentals/news may be prepared even for quiet constituents.
+                    # Sector calculations need the instrument's Zerodha daily history
+                    # (or an attempted history fetch that failed).
+                    if part=="sector" and token not in self.history and token not in self.history_errors:
+                        continue
+                    e=self.research.get(token,{}).get(part)
+                    candidates.append((bool(e), e["expires"] if e else self._running_since,
+                                       position,token,part))
+            if not candidates: return None
+            _,_,_,token,part=min(candidates)
+            self.research_claimed.add(token)
+            return token,part
+    def _research_loop(self):
+        while not self.stop_event.is_set():
+            active,now,ticks=self._active()
+            if not active or not any(evaluate_tick(ticks.get(t),now)["trade_fresh"] for t in self.tokens):
+                self.stop_event.wait(2); continue
+            chosen=self._select_research(now,ticks)
+            if chosen is None:
+                self.stop_event.wait(2); continue
+            token,part=chosen
+            item=self.items[token]; symbol=item["Symbol"]; exchange=item["Exchange"]
+            ticker=symbol+(".NS" if exchange=="NSE" else ".BO")
+            try:
+                if part=="fundamental":
+                    value=core.fundamental_assessment_v3(ticker)
+                elif part=="news":
+                    with self.lock:
+                        f=self.research.get(token,{}).get("fundamental",{}).get("value",{})
+                    company=(f.get("Profile") or {}).get("shortName") or item["Name"] or symbol
+                    headlines=core.fetch_comprehensive_news(symbol,company,limit=24,query_limit=2)
+                    value=core.rule_news_assessment(headlines)
+                    value["Latest Publication"]=next((x.get("Published UTC") or x.get("published") for x in headlines),None)
+                    value["Sources"]="; ".join(sorted({str(x.get("source","")) for x in headlines if x.get("source")}))
+                    value["Headlines"]=headlines
+                else:
+                    with self.lock: f=self.research.get(token,{}).get("fundamental",{}).get("value",{})
+                    sector=(f.get("Profile") or {}).get("sector","")
+                    def provider(t,p,i):
+                        if t==ticker:
+                            with self.lock: daily=self.history.get(token,{}).get("daily")
+                            return daily if daily is not None else pd.DataFrame()
+                        return self._read_index(t,p,i)
+                    value=core.sector_assessment_for_stock(ticker,sector,exchange,history_provider=provider)
+                available=bool(value.get("Available") and value.get("Score") is not None)
+            except Exception as exc:
+                value={"Available":False,"Score":None,"Coverage":0}
+                available=False
+                with self.lock: self.research_errors[(token,part)]=type(exc).__name__
+            done=self.now()
+            with self.lock:
+                self.research_claimed.discard(token)
+                if self.stop_event.is_set(): return
+                self.research.setdefault(token,{})[part]={"value":value,"expires":done+timedelta(seconds=TTL[part] if available else RETRY),"retrieved":done}
+                self._publish(token,done)
+    def score_archive(self):
+        """Latest previously valid Swing scores, explicitly for historical use only."""
+        with self.lock:
+            return pd.DataFrame(list(self.archive.values()))
+    def detail(self,token):
+        with self.lock:
+            tech=dict(self.tech.get(int(token),{}))
+            research=dict(self.research.get(int(token),{}))
+        vals,states=research_at(research,self.now())
+        return tech,vals,states
+    def report(self,holdings=()):
+        """Return all subscribed rows; rank only fresh, fully covered analysis."""
+        status,_,ticks,subscribed=self.manager.snapshot()
+        now=self.now(); market_open=self.open(now) and not self.stop_event.is_set() and status=="CONNECTED"
+        subscribed=set(subscribed)
+        holdings=set(holdings)
+        with self.lock:
+            techs={t:dict(x) for t,x in self.tech.items()}
+            scores={t:dict(x) for t,x in self.rows.items()}
+            research={t:dict(x) for t,x in self.research.items()}
+            history=set(t for t,h in self.history.items() if h["day"]==now.date() and (self.mode=="Swing" or len(h["intraday"])>=60))
+            errors=dict(self.history_errors); tech_errors=dict(self.tech_errors)
+        output=[]
+        for t,item in self.items.items():
+            tick=ticks.get(t) or {}; q=evaluate_tick(tick,now,market_open and t in subscribed)
+            tech=techs.get(t); research_entry=research.get(t,{})
+            _,research_states=research_at(research_entry,now)
+            base={"Token":t,"Exchange":item["Exchange"],"Symbol":item["Symbol"],"Mode":self.mode,
+                  "LTP":tick.get("last_price"),"Last Tick Time":timestamp(tick.get("exchange_timestamp")),
+                  "Receive Time":timestamp(tick.get("received_at")),"Last Trade Time":timestamp(tick.get("last_trade_time")),
+                  "Tick Age (s)":q["exchange_age"],"Trade Age (s)":q["trade_age"],"Receive Age (s)":q["receive_age"],
+                  "Data Source":"Zerodha","Feed Status":q["status"] if status=="CONNECTED" else "DISCONNECTED",
+                  "Last Candle Time":tech.get("Candle time") if tech else None,
+                  "Analysis trade age (s)":age_seconds(now,tech.get("Score trade time")) if tech else None,
+                  "Candle start age (s)":age_seconds(now,tech.get("Candle time")) if tech else None,
+                  "Analyzed At IST":tech.get("Analyzed At IST") if tech else None,
+                  "History Status":"READY" if t in history else "RETRY" if t in errors else "PENDING",
+                  "Research attempted components":sum(p in research_entry for p in PARTS),
+                  "Fundamental Status":research_states["fundamental"],"News Status":research_states["news"],
+                  "Sector Status":research_states["sector"],
+                  "Analysis Status":"WAITING FOR FRESH TICK","Recommendation":"DATA INCOMPLETE","_rankable":False}
+            if q["trade_fresh"] and t in subscribed:
+                if t not in history: base["Analysis Status"]="WARM-UP PENDING" if t not in errors else "HISTORY RETRY: "+errors[t]
+                elif t in tech_errors: base["Analysis Status"]=tech_errors[t]
+                elif not tech: base["Analysis Status"]="SCANNING"
+                elif not within_window(base["Analysis trade age (s)"]): base["Analysis Status"]="SCORE UPDATING / STALE"
+                else:
+                    # Re-evaluate expiration and optional holdings at report time. Cached scores
+                    # never leak through a stale tick or stale scored input.
+                    vals,states=research_at(research_entry,now)
+                    qualified=item["Exchange"]+":"+item["Symbol"]
+                    holding=qualified in holdings
+                    cached=scores.get(t,{})
+                    if holding or not cached or any(cached.get(p.title()+" Status")!=states[p] for p in PARTS):
+                        cached=score_row(tech,research_entry,now,holding)
+                    base.update(cached)
+                    for name in ("Price","Signal","RSI","ADX","EMA20","EMA50","Volume Ratio","Entry","Stop Loss","Target 1","Target 2","Risk Reward","Market Trend","Daily Confirmation"):
+                        base[name]=tech.get(name)
+                    base["Analysis Status"]="COMPLETE" if base["_rankable"] else "TECHNICAL READY / RESEARCH PENDING"
+            output.append(base)
+        frame=pd.DataFrame(output)
+        if frame.empty: return frame
+        for c in ("Common Score /100","Technical /10","V3 Integrated /100","Data Coverage %"):
+            if c not in frame: frame[c]=np.nan
+        frame=frame.sort_values(["_rankable","Common Score /100","Technical /10","Exchange","Symbol"],
+                    ascending=[False,False,False,True,True],na_position="last").reset_index(drop=True)
+        frame.insert(0,"Rank",pd.Series(pd.NA,index=frame.index,dtype="Int64"))
+        valid=frame["_rankable"].fillna(False)&frame["Common Score /100"].notna()
+        frame.loc[valid,"Rank"]=range(1,int(valid.sum())+1)
+        return frame.drop(columns=["_rankable"])
+
+class AutoAnalysisController:
+    def __init__(self):
+        self.lock=RLock(); self.run=None
+    def start(self,manager,key,access,subscribed,master,mode,calendar=normal_open,aliases=None):
+        with self.lock:
+            old=self.run
+            if old: old.stop()
+            new=AutoAnalysisRun(manager,key,access,subscribed,master,mode,calendar,aliases)
+            # Research is mode-independent; preserve valid caches on Swing/Intraday switches
+            # only for the same authenticated session and subscribed tokens.
+            if old and old.access==access and old.api_key==key:
+                with old.lock:
+                    new.history={t:h for t,h in old.history.items() if t in new.items}
+                    new.research={t:dict(v) for t,v in old.research.items() if t in new.items}
+                    new.archive={t:dict(v) for t,v in old.archive.items() if t in new.items}
+            self.run=new
+            self.run.start()
+    def stop(self):
+        with self.lock:
+            if self.run: self.run.stop()
+            self.run=None
+    def current(self):
+        with self.lock: return self.run

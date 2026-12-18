@@ -1,6 +1,5 @@
 """Explicit constituent mapping; never substitute the full instrument master."""
 import pandas as pd
-import requests
 import io
 
 NSE_URL='https://www.niftyindices.com/IndexConstituent/ind_nifty500list.csv'

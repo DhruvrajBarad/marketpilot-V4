@@ -17,12 +17,13 @@ class ReleaseTests(unittest.TestCase):
     def test_corroboration_import_and_use(self):
         result = corroboration([{"title":"Test report", "Publisher Domain":"example.com", "Published UTC":"2025-01-01"}])
         self.assertEqual(result[0]["Matching headline publishers"],1)
-    def test_import_order(self):
+    def test_single_report_imports(self):
         tree = ast.parse(Path("app.py").read_text())
-        helper = next(n.lineno for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="_cached_kite_history")
-        history = next(n.lineno for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="get_history")
-        self.assertLess(helper, history)
-        self.assertNotIn("from quality import",Path("app.py").read_text())
+        source=Path("app.py").read_text()
+        self.assertIn("from mp_v4_oneclick import OneClickReport",source)
+        self.assertIn("from mp_v4_auto_ui import render_master_report",source)
+        self.assertNotIn("from quality import",source)
+        self.assertNotIn("mp_v4_backtest",source)
     def test_master_resolution(self):
         master = pd.DataFrame([{"exchange":"NSE","tradingsymbol":"NIFTY 50","segment":"INDICES","instrument_token":1,"exchange_token":1},
                                {"exchange":"BSE","tradingsymbol":"TEST","segment":"BSE","instrument_token":2,"exchange_token":500123}])

@@ -16,7 +16,7 @@ if failures:
     print("Missing or mixed release files:", ", ".join(failures))
     sys.exit(1)
 print("Release:", manifest["release"], "— source checksums match.")
-missing = [m for m in ("pandas","numpy","streamlit","kiteconnect","requests","yfinance","plotly","matplotlib","cryptography","dotenv","PIL","exchange_calendars") if importlib.util.find_spec(m) is None]
+missing = [m for m in ("pandas","numpy","streamlit","kiteconnect","requests","yfinance","openpyxl","cryptography","dotenv","exchange_calendars") if importlib.util.find_spec(m) is None]
 if missing:
     print("Runtime dependencies not installed:", ", ".join(missing))
     print("Install requirements.txt before running Streamlit.")
@@ -25,4 +25,8 @@ from mp_v4_quality import utc_now, news_metadata, tick_ages, corroboration
 from mp_v4_market import resolve_instrument
 from mp_v4_evidence import provider_dates
 from mp_v4_freshness import evaluate_tick, candle_matches_fresh_trade
+from mp_v4_oneclick import OneClickReport, build_universe, full_report
+from mp_v4_auto_analysis import AutoAnalysisController, AutoAnalysisRun
+from mp_v4_analysis_core import integrated_score_v3, master_score_v4
+from mp_v4_auto_ui import render_master_report
 print("Helper imports: OK")

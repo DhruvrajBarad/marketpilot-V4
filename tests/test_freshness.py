@@ -60,8 +60,8 @@ class FreshnessTests(unittest.TestCase):
         self.assertNotIn("from mp_v4_health",src)
         self.assertNotIn("_background_monitor(",src)
         self.assertNotIn("health-monitor:",Path("docker-compose.yml").read_text())
-        pages=[n for n in tree.body if isinstance(n,ast.If) and isinstance(n.test,ast.Compare) and isinstance(n.test.left,ast.Name) and n.test.left.id=="active_page"]
-        self.assertEqual(len(pages),10)
-        self.assertIn('st.checkbox("Automatic Common Score ranking (slower)", value=False',src)
-        self.assertIn('st.checkbox("Show selected stock chart / AI", value=False',src)
+        self.assertNotIn("active_page",src)
+        self.assertNotIn("Open section",src)
+        self.assertIn("service.generate(",src)
+        self.assertIn("live_report_fragment()",src)
 if __name__=="__main__":unittest.main()

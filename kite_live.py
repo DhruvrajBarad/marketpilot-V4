@@ -59,7 +59,7 @@ def load_equity_instruments(api_key: str, access_token: str, exchanges=("NSE", "
     data = pd.concat(frames, ignore_index=True)
     if "instrument_type" in data:
         data = data[(data["instrument_type"].astype(str).str.upper().eq("EQ") | data.get("segment", pd.Series("", index=data.index)).astype(str).str.upper().eq("INDICES"))]
-    data = data.drop_duplicates(subset=["exchange", "tradingsymbol"], keep="first")
+    data = data.drop_duplicates(subset=["exchange", "tradingsymbol", "instrument_token"], keep="first")
     data["instrument_token"] = pd.to_numeric(data["instrument_token"], errors="coerce")
     data = data.dropna(subset=["instrument_token"])
     data["instrument_token"] = data["instrument_token"].astype("int64")
@@ -220,19 +220,31 @@ class LiveTickerManager:
             return dict(self._ticks.get(int(token), {}))
 
     def tick_and_candles(self, token):
+        # Copy the matching tick and candle records atomically; pandas work stays
+        # outside the socket lock so analysis does not stall incoming WebSocket ticks.
         with self._lock:
-            return self.tick_snapshot(token), self.candle_snapshot(token)
+            tick = dict(self._ticks.get(int(token), {}))
+            rows = self._candle_rows(token, True)
+        return tick, self._candle_frame(rows)
 
     def candle_count(self, token):
         with self._lock:
             return len(self._candles.get(int(token), [])) + int(int(token) in self._current_candles)
 
+    def _candle_rows(self, token, include_current):
+        rows = list(self._candles.get(int(token), []))
+        current = self._current_candles.get(int(token))
+        if include_current and current is not None:
+            rows.append(dict(current))
+        return rows
+
     def candle_snapshot(self, token: int, include_current: bool = True) -> pd.DataFrame:
         with self._lock:
-            rows = list(self._candles.get(int(token), []))
-            current = self._current_candles.get(int(token))
-            if include_current and current is not None:
-                rows.append(dict(current))
+            rows = self._candle_rows(token, include_current)
+        return self._candle_frame(rows)
+
+    @staticmethod
+    def _candle_frame(rows):
         if not rows:
             return pd.DataFrame(columns=["Open", "High", "Low", "Close", "Volume"])
         frame = pd.DataFrame(rows).drop_duplicates(subset=["Datetime"], keep="last")
