@@ -179,6 +179,7 @@ with st.sidebar:
         st.query_params.clear()
         st.rerun()
     mode=st.radio("Report analysis mode",["Swing","Intraday"],horizontal=True,key="mp_oneclick_mode")
+    st.caption("Swing: 1-day candles · Intraday: 15-minute candles")
     with st.expander("BSE 500 constituent setup",expanded=not (bse_url or local_bse)):
         st.caption("One-time setup. Use the actual BSE 500 constituent CSV or configure BSE500_CSV_URL in Secrets. Snapshot date should be checked.")
         upload=st.file_uploader("BSE 500 CSV",type=["csv"],key="mp_oneclick_bse")
@@ -190,7 +191,7 @@ st.title("MarketPilot V4 · Live Master Report")
 st.caption("NSE 500 + BSE 500 • one-click technical, fundamental, news, sector and consistency analysis")
 controls,stop_control=st.columns([3,1])
 can_generate=bool(api_key and api_secret and encrypted_ready and (request_token or access))
-generate=controls.button("Generate V4 Report — NSE 500 + BSE 500",type="primary",use_container_width=True,
+generate=controls.button(f"Generate V4 Report — {mode} · NSE 500 + BSE 500",type="primary",use_container_width=True,
                          disabled=not can_generate,key="mp_generate")
 current=service.controller.current()
 if stop_control.button("Stop Live",use_container_width=True,disabled=not bool(current and current.api_key==api_key and current.access==access),key="mp_stop"):
@@ -232,5 +233,5 @@ elif not can_generate:
 # One page; no navigation, tabs, separate scanner or manual research buttons.
 @st.fragment(run_every="5s")
 def live_report_fragment():
-    render_master_report(service,api_key,st.session_state.get("kite_access_token",""))
+    render_master_report(service,api_key,st.session_state.get("kite_access_token",""),mode)
 live_report_fragment()

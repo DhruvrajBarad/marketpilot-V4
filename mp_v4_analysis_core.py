@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from mp_v4_quality import utc_now, corroboration
 from mp_v4_evidence import provider_dates
+from mp_v4_trade_report import levels
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
 def _india_now():
@@ -397,12 +398,8 @@ def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNO
         prev_high = float(latest["High20Prev"])
         support = float(latest["Support20"]) if pd.notna(latest["Support20"]) else float(df["Low"].tail(20).min())
         resistance = float(latest["Resistance20"]) if pd.notna(latest["Resistance20"]) else prev_high
-        stop = min(close - 1.5 * atr, support - 0.15 * atr)
-        if stop <= 0 or stop >= close:
-            stop = close - 1.5 * atr
-        risk_per_share = close - stop
-        target1, target2 = close + 2 * risk_per_share, close + 3 * risk_per_share
-        rr1 = (target1 - close) / risk_per_share if risk_per_share else 0
+        plan = levels(close, atr, support, mode)
+        rr1 = plan.get("Risk Reward", 0.0)
 
         score_parts = {}
         score_parts["Trend"] = (2.0 if close > ema20 > ema50 else 1.0 if close > ema20 else 0.0, 2.0)
@@ -464,9 +461,8 @@ def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNO
             "MACD": round(float(latest["MACD"]), 4), "ADX": round(float(latest["ADX"]), 2),
             "VWAP": round(float(latest["VWAP"]), 2) if pd.notna(latest["VWAP"]) else np.nan,
             "Supertrend": round(float(latest["Supertrend"]), 2) if pd.notna(latest["Supertrend"]) else np.nan,
-            "Score": score, "Signal": signal, "Entry": round(close, 2),
-            "Stop Loss": round(stop, 2), "Target 1": round(target1, 2),
-            "Target 2": round(target2, 2), "Support": round(support, 2),
+            "Score": score, "Signal": signal, "ATR": atr,
+            **plan, "Support": round(support, 2),
             "Resistance": round(resistance, 2), "Risk Reward": round(rr1, 2),
             "Market Trend": market_filter, "Daily Confirmation": daily_confirmation,
             "Mode": mode, "Breakdown": reasons, "Chart": df if include_chart else None,

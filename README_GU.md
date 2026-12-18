@@ -1,4 +1,4 @@
-# MarketPilot V4 — One-Click Live Master Report
+# MarketPilot V4 — Mode-wise V4 Master Report + Buy Shortlist
 
 આ releaseમાં **ફક્ત એક V4 Master Report સ્ક્રીન** છે. અગાઉના Market Scanner, V3 Integrated Analysis, Live Data, Single Stock + AI, Sector Strength, Risk Calculator, Backtesting, Trading Journal અને Guide tabs કાઢી નાખવામાં આવ્યા છે. Technical, Fundamental, News, Sector, rule-based AI consistency તથા internal integrated-coverage calculation backendમાં ચાલુ છે. જૂની આવૃત્તિની ZIP અલગ રાખવામાં આવી છે.
 
@@ -13,13 +13,26 @@
 ## દરરોજ ઉપયોગ
 
 1. Zerodha Login / Authorise અને જરૂરી 2FA પૂર્ણ કરો. Zerodha callback મળતાં report button OAuth request token exchange અને encrypted storage પણ કરે છે. પહેલેથી saved access token હોય તો ફરી Generate સમયે જરૂરી verification થાય છે. Expired token હોય તો Zerodha Login ફરી કરવો.
-2. Default Swing છે; Intraday જોઈએ તો sidebarમાં report mode બદલો (નવો mode ત્યારે જ લાગુ પડે જ્યારે Generate દબાવો).
+2. Default Swing છે; Intraday જોઈએ તો sidebarમાં report mode બદલો (નવો mode ત્યારે જ લાગુ પડે જ્યારે Generate દબાવો; ત્યાં સુધી અગાઉના modeનો report છુપાવી દેવાય છે).
 3. મુખ્ય screenમાં **Generate V4 Report — NSE 500 + BSE 500** એક જ વાર દબાવો. અલગ Load Instruments, Start Live Quotes, Run Scanner, V3 અથવા Generate Master buttons નથી. એક click બંને lists validate કરે, Zerodha master map કરે, mapped instruments subscribe કરે અને automatic workers શરૂ કરે છે. Same authorised session, unchanged mapping and same modeમાં વારંવાર click કરવાથી ફરી socket/worker શરૂ થતો નથી.
 4. Fresh market trade મળતાં mapped constituents માટે history warm-up તથા Fundamental/News research શરૂ થાય છે. Sector historical data મળે પછી ગણાય છે. Technical scoring માત્ર તે stockના fresh trade/candle પરથી થાય છે. Report 5 secondsએ આપમેળે refresh થાય છે.
 5. Reportમાં બંને indexના **બધા constituent rows** જોવા મળે છે, જેમાં unmapped, no tick, stale, pending અથવા insufficient data rows પણ સામેલ છે. Duplicate/ambiguous tokens ક્યારેય silent રીતે collapse નથી થતા. Exchange filter માત્ર view માટે છે; CSV/Excel સંપૂર્ણ constituent list આપે છે.
 6. Final Rank, common score તથા recommendation ફક્ત fresh and full-coverage rows માટે દર્શાય છે. Partial researchમાં component/analysis status દેખાય, final score અથવા recommendation નહીં. 60 seconds સુધીના eligible live trade fresh; exchange, receipt અને trade time અલગ ચકાસાય છે. Historical અથવા stale quoteનું "Live LTP" ખાલી રહે છે; જૂનું last received LTP માત્ર diagnosticsમાં છે.
-7. Download full V4 report (CSV) current snapshot આપે છે. Optional Excel download એક જ V4 worksheetમાં તમામ constituents આપે છે, refresh overhead ઘટાડવા 30-second timestamped cache છે. Diagnostics optional checkboxથી timestamps/mapping/source/coverage જોઈ શકાય છે.
+7. Download full V4 report (CSV) current snapshot આપે છે. Buy Shortlist CSV અલગ download થાય છે. Optional Excelમાં V4 Master Report અને Buy Shortlist એમ બે worksheets છે. Refresh overhead ઘટાડવા 30-second timestamped workbook cache છે, mode / shortlist membership બદલાતાં cache ફરી બને છે. Diagnostics optional checkboxથી timestamps/mapping/source/coverage જોઈ શકાય છે.
 8. Stop Live/Logoutથી live service બંધ થાય છે. App માત્ર research કરે છે, કોઈ order placement/modification/cancellation API ઉપલબ્ધ નથી.
+
+## Mode-wise Buy Shortlist (એક જ સ્ક્રીન)
+
+V4 reportના વર્તમાન LIVE, COMPLETE, fully ranked અને exact STRONG BUY અથવા BUY WATCH rowsમાંથી automatic shortlist બને છે. NSE તથા BSEના સમાન symbol અલગ exchange પ્રમાણે જ દેખાય છે. Main reportની view filters shortlistને અસર કરતી નથી. Current mode દરેક row અને download filenameમાં હોય છે.
+
+- Buy Price = selected-modeની analysed candleનો close; તે ચોક્કસ execution ભાવ નહીં, એક reference છે. Latest trade LTP અને તેની IST timestamp અલગ છે. Trade, quote અને receive timestamps માટે 60 seconds inclusive rule લાગુ છે.
+- Intraday: 15-minute candles અને daily trend confirmation; SL1 = 1 ATR, SL2 = ઓછામાં ઓછું 1.5 ATR અથવા supportથી 0.15 ATR નીચે, જો lower support હોય.
+- Swing: daily candles; SL1 = 1.5 ATR, SL2 = ઓછામાં ઓછું 2 ATR અથવા supportથી 0.15 ATR નીચે, જો lower support હોય.
+- R = Buy Price − SL2. Target 1 = Buy Price + 2R અને Target 2 = Buy Price + 3R. SL1 tight અને SL2 wider alternative છે; બંનેને એકસાથે order તરીકે ન લેવું. ₹0.01 precision માત્ર report માટે છે, actual exchange tick-size અથવા order validation નહીં.
+- Risk per Share (SL2), Reward/Risk T1 & T2, V4 Score, Report IST, Mode અને Plan Status પણ દેખાય છે. BUY WATCHમાં confirmation pending; LTP entryથી 0.25 ATR કરતાં વધારે દૂર હોય તો PRICE MOVED, SL1 સુધી નીચે કે T1 સુધી ઉપર પહોંચી જાય તો reassessment warning. Invalid / nonpositive / unavailable levels blank, fabricated values નહીં.
+- Market closed અથવા socket disconnected હોય ત્યારે **LAST VALIDATED** shortlist માત્ર આ જ authenticated active runના અગાઉના ranked reportમાંથી મળે છે. તે snapshotનો LTP/Trade IST/Report IST જાળવે છે, દરેક row પર HISTORICAL ONLY status છે; તે current BUY signal નથી. Fresh market દરમિયાન historical fallback નહીં. જો prior validated shortlist ન હોય (first login, Stop, server restart, નવા mode અથવા generation), તો historical shortlist ખાલી છે. Snapshot server memoryમાં છે, diskમાં persist થતો નથી.
+- Targets volatility આધારિત scenarios છે, સફળતાની શક્યતા કે return guarantee નથી. Price gap, slippage, liquidity, market announcements, actual lot/tick-size અને વ્યક્તિગત risk limits independent રીતે ધ્યાનમાં લેવા જરૂરી છે. Stop price એ guaranteed execution ન હોય. Brokerage/taxes અથવા order execution આ reportમાં ગણાતા નથી.
+- [SEBI Investor — factors to consider before investing](https://investor.sebi.gov.in/investment-thingsbeforeinv.html).
 
 ## આ ગણતરીઓ અને મર્યાદા
 
@@ -36,4 +49,4 @@ From the extracted project root:
     python -m unittest discover -s tests -v
     python verify_release.py
 
-52 automated regression tests passed, including 1,000 synthetic constituent rows, one-click subscription, both exchanges, idempotent repeat click, partial BSE rejection, missing and ambiguous mapping, duplicate-token protection, current live rank gate, stale-price suppression, quiet-constituent enrichment, full 1,000-row export and single-screen navigation. ZIP integrity and checksums validated. Tests use synthetic market data and mocked connections; actual Streamlit UI/mobile/browser, real Zerodha account and provider calls require deployment testing. Runtime dependencies are not all installed in the local verification environment.
+63 automated regression tests passed, including 1,000 synthetic constituent rows, one-click subscription, both exchanges, idempotent repeat click, partial BSE rejection, missing and ambiguous mapping, duplicate-token protection, current live rank gate, stale-price suppression, quiet-constituent enrichment, full 1,000-row export, single-screen navigation, selected mode, level geometry, exact shortlist classification, 60-second boundary, snapshot isolation, dual worksheet export and technical level propagation. ZIP integrity and checksums validated. Tests use synthetic market data and mocked connections; actual Streamlit UI/mobile/browser, real Zerodha account and provider calls require deployment testing. Runtime dependencies are not all installed in the local verification environment.

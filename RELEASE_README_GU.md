@@ -1,2 +1,2 @@
-# MarketPilot V4 One-Click release
-Read README_GU.md for setup, Generate V4 Report, CSV/Excel exports, coverage statuses and remaining live-account limitations. Replace the whole repository with this edition's project files (app.py is still the entry point). Remove obsolete UI files if updating an existing repository. Keep Secrets private; never commit the access token or encryption key.
+# MarketPilot V4 — Mode-wise Master Report + Buy Shortlist
+Read README_GU.md for setup, mode selection, the single Generate button, ATR-based indicative plans, CSV/Excel exports, historical snapshot rules, coverage statuses and limitations. Replace all project files from this edition (app.py remains the entry point). Keep secrets, token and encryption key private. No order placement. Actual Streamlit/Zerodha live-account testing is still required.

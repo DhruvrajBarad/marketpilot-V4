@@ -7,6 +7,7 @@ from itertools import zip_longest
 from zoneinfo import ZoneInfo
 import pandas as pd
 from universe500 import read_members
+from mp_v4_trade_report import build_shortlist, historical_shortlist
 
 IST=ZoneInfo("Asia/Kolkata")
 ACTIVE_SOCKET_STATES={"CONNECTING","CONNECTED","CONNECTED_NO_TICKS"}
@@ -85,7 +86,7 @@ def build_universe(master,nse_members,bse_members):
     frame=pd.DataFrame(interleaved,columns=m.columns)
     return Universe(frame,inventory)
 
-def full_report(inventory,scored):
+def full_report(inventory,scored,mode=None):
     """Join only subscribed token results, retaining every constituent and explicit unavailable states."""
     inv=inventory.copy()
     if inv.empty: return inv
@@ -93,6 +94,8 @@ def full_report(inventory,scored):
     missing=inv.loc[inv.Token.isna()].copy()
     if scored is None or scored.empty: scored=pd.DataFrame(columns=["Token"])
     scored=scored.copy()
+    if mode is not None and "Mode" in scored:
+        scored=scored.loc[scored["Mode"].eq(mode)].copy()
     # Engine must emit exactly one row per subscribed instrument.
     scored=scored.drop_duplicates(subset="Token",keep="last")
     scored["Token"]=pd.to_numeric(scored["Token"],errors="coerce").astype("Int64")
@@ -105,6 +108,7 @@ def full_report(inventory,scored):
     missing=missing.assign(**{"Feed Status":"MAPPING_ERROR","Analysis Status":missing["Mapping Status"],
                              "Recommendation":"DATA INCOMPLETE","Data Source":"Unavailable"})
     result=pd.concat([result,missing],ignore_index=True)
+    if mode is not None: result["Mode"]=mode
     for col in ("Rank","Common Score /100","Technical /10","Fundamental /10","News /10","Sector /10","AI Consistency /10","Data Coverage %","LTP","Trade Age (s)"):
         if col not in result: result[col]=pd.NA
         result[col]=pd.to_numeric(result[col],errors="coerce")
@@ -134,6 +138,7 @@ class OneClickReport:
         self.manager=manager; self.controller=controller
         self.lock=RLock()
         self.universe=None; self.sources={}; self.started_at=None
+        self.last_shortlist=None; self.snapshot_key=None
     def generate(self,key,access,mode,load_master,load_nse,load_bse,calendar_factory,aliases=None):
         if not key or not access: raise SetupError("Complete Zerodha Login before generating the report.")
         if mode not in {"Swing","Intraday"}: raise SetupError("Choose Swing or Intraday.")
@@ -153,9 +158,12 @@ class OneClickReport:
             same_socket=same_session and state in ACTIVE_SOCKET_STATES and set(active_tokens)==set(tokens)
             same_symbols=bool(same_socket and all(prior.items.get(int(r.instrument_token),{}).get("Symbol")==r.tradingsymbol and prior.items.get(int(r.instrument_token),{}).get("Exchange")==r.exchange for r in universe.mapped.itertuples()))
             if same_symbols and prior.mode==mode and not prior.stop_event.is_set():
+                if self.universe is None or not self.universe.inventory.equals(universe.inventory):
+                    self.last_shortlist=None; self.snapshot_key=None
                 self.universe=universe
                 self.sources={"NSE":"Nifty Indices constituent CSV","BSE":source}
                 return universe
+            self.last_shortlist=None; self.snapshot_key=None
             calendar=calendar_factory()
             try:
                 if not same_socket:
@@ -171,15 +179,37 @@ class OneClickReport:
             self.sources={"NSE":"Nifty Indices constituent CSV","BSE":source}
             self.started_at=datetime.now(IST)
             return universe
-    def current(self,key,access,holdings=()):
+    def current(self,key,access,holdings=(),mode=None):
         with self.lock:
             run=self.controller.current()
             if run is None or self.universe is None or not key or not access or run.api_key!=key or run.access!=access:
                 return None,None,{},None
-            frame=full_report(self.universe.inventory,run.report(holdings))
+            if mode is not None and run.mode!=mode:
+                return None,None,{},None
+            frame=full_report(self.universe.inventory,run.report(holdings),run.mode)
             return run,frame,dict(self.sources),self.started_at
+    def shortlist(self,key,access,mode,frame,run,holdings=()):
+        with self.lock:
+            current=self.controller.current()
+            if current is not run or current is None or current.api_key!=key or current.access!=access or current.mode!=mode:
+                return build_shortlist(None,mode,datetime.now(IST))
+            now=run.now()
+            live=build_shortlist(frame,mode,now)
+            identity=(id(run),mode,tuple(sorted(holdings)))
+            if self.snapshot_key!=identity:
+                self.last_shortlist=None; self.snapshot_key=identity
+            if frame is not None and "Rank" in frame and frame.Rank.notna().any():
+                # An empty current shortlist replaces a previous buy snapshot.
+                self.last_shortlist=live.copy(deep=True)
+            state,_,_,_=self.manager.snapshot()
+            if not run.open(now) or state!="CONNECTED":
+                if self.last_shortlist is not None:
+                    return historical_shortlist(self.last_shortlist)
+                return live.iloc[0:0]
+            return live
     def stop(self):
         with self.lock:
             self.controller.stop()
             self.manager.stop()
             self.universe=None; self.sources={}; self.started_at=None
+            self.last_shortlist=None; self.snapshot_key=None

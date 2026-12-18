@@ -1,0 +1,107 @@
+"""Mode-specific indicative long setup levels and strictly filtered V4 shortlist."""
+from __future__ import annotations
+import io
+import math
+import pandas as pd
+from zoneinfo import ZoneInfo
+from mp_v4_freshness import age_seconds, within_window
+
+IST=ZoneInfo("Asia/Kolkata")
+MODES={"Intraday":(1.0,1.5),"Swing":(1.5,2.0)}
+BUY_ACTIONS={"STRONG BUY","BUY WATCH"}
+SHORTLIST_COLUMNS=[
+    "Exchange","Symbol","LTP","Recommendation","Buy Price","Target Price 1","Target Price 2",
+    "Stop Loss 1","Stop Loss 2","LTP Type","Last Trade IST","Report IST","Mode","V4 Score /100",
+    "Risk / Share (SL2)","R:R T1","R:R T2","Plan Status",
+]
+
+def number(value):
+    try:
+        value=float(value)
+        return value if math.isfinite(value) else None
+    except (ValueError,TypeError,OverflowError):
+        return None
+
+def levels(close,atr,support,mode):
+    """Entry reference and 2R/3R scenarios from the wider protective stop.
+    The two stops are alternatives, not simultaneous orders. Prices are indicative
+    to paise precision, not exchange tick-size validated.
+    """
+    price,atr,support=map(number,(close,atr,support))
+    if mode not in MODES or price is None or atr is None or min(price,atr)<=0: return {}
+    tight,wide=MODES[mode]
+    entry=round(price,2)
+    stop1=round(price-tight*atr,2)
+    atr_stop=price-wide*atr
+    stop2=round(min(atr_stop,support-.15*atr) if support is not None and 0<support<price else atr_stop,2)
+    if not all(math.isfinite(v) for v in (entry,stop1,stop2)) or not 0<stop2<stop1<entry: return {}
+    risk=round(entry-stop2,2)
+    t1=round(entry+2*risk,2); t2=round(entry+3*risk,2)
+    if not all(math.isfinite(v) for v in (t1,t2,risk)) or not entry<t1<t2: return {}
+    return {"Entry":entry,"Stop Loss":stop2,"Stop Loss 1":stop1,"Stop Loss 2":stop2,
+            "Target 1":t1,"Target 2":t2,"Risk Reward":round((t1-entry)/risk,2)}
+
+def ist_string(value):
+    try:
+        t=pd.Timestamp(value)
+        if pd.isna(t) or t.tzinfo is None: return ""
+        return t.tz_convert(IST).isoformat(timespec="seconds")
+    except (ValueError,TypeError,OverflowError):
+        return ""
+
+def plan_for_row(row):
+    fields=("Entry","Target 1","Target 2","Stop Loss 1","Stop Loss 2")
+    e,t1,t2,s1,s2=(number(row.get(c)) for c in fields)
+    ltp=number(row.get("LTP")); atr=number(row.get("ATR"))
+    if any(x is None for x in (e,t1,t2,s1,s2,ltp,atr)) or not 0<s2<s1<e<t1<t2 or min(ltp,atr)<=0:
+        return {"Plan Status":"LEVELS UNAVAILABLE — verify candles / price precision"}
+    risk=round(e-s2,2)
+    if risk<=0: return {"Plan Status":"LEVELS UNAVAILABLE"}
+    # These labels qualify the existing model classification, not trading orders.
+    if ltp<=s1: status="STOP REGION — re-evaluate"
+    elif ltp>=t1: status="TARGET REGION — re-evaluate"
+    elif abs(ltp-e)>.25*atr+.005: status="PRICE MOVED — refresh setup"
+    elif row.get("Recommendation")=="BUY WATCH": status="WATCH — confirmation pending"
+    elif row.get("Mode")=="Intraday" and str(row.get("Daily Confirmation"))!="BULLISH": status="WATCH — daily trend not confirmed"
+    else: status="SETUP REFERENCE — verify before use"
+    return {"Buy Price":e,"Target Price 1":t1,"Target Price 2":t2,"Stop Loss 1":s1,"Stop Loss 2":s2,
+            "Risk / Share (SL2)":risk,"R:R T1":round((t1-e)/risk,2),"R:R T2":round((t2-e)/risk,2),
+            "Plan Status":status}
+
+def build_shortlist(frame,mode,now):
+    """Only current, fully ranked, exact V4 BUY classifications for the selected mode."""
+    if mode not in MODES: raise ValueError("Invalid analysis mode")
+    wanted={"Rank","Mode","Feed Status","Analysis Status","Recommendation","Exchange","Symbol","LTP","Common Score /100"}
+    if frame is None or frame.empty or not wanted.issubset(frame.columns):
+        return pd.DataFrame(columns=SHORTLIST_COLUMNS)
+    mask=(frame["Mode"].eq(mode)&frame["Feed Status"].eq("LIVE")&frame["Analysis Status"].eq("COMPLETE")&
+          frame.Rank.notna()&frame["Recommendation"].isin(BUY_ACTIONS))
+    candidates=frame.loc[mask].sort_values("Rank",kind="stable")
+    rows=[]
+    for row in candidates.to_dict("records"):
+        ltp=number(row.get("LTP")); score=number(row.get("Common Score /100"))
+        if ltp is None or ltp<=0 or score is None or not 0<=score<=100: continue
+        if not all(within_window(age_seconds(now,row.get(name))) for name in ("Last Trade Time","Last Tick Time","Receive Time")): continue
+        rows.append({"Exchange":row["Exchange"],"Symbol":row["Symbol"],"LTP":ltp,
+                     "Recommendation":row["Recommendation"],"Mode":mode,"LTP Type":"LIVE",
+                     "Last Trade IST":ist_string(row.get("Last Trade Time")),"Report IST":ist_string(now),
+                     "V4 Score /100":score,**plan_for_row(row)})
+    return pd.DataFrame(rows,columns=SHORTLIST_COLUMNS)
+
+def historical_shortlist(frame):
+    """Previously validated candidates are descriptive snapshots, not current signals."""
+    previous=frame.copy(deep=True)
+    previous["LTP Type"]="LAST VALIDATED"
+    previous["Plan Status"]="HISTORICAL ONLY — no current signal"
+    return previous
+
+def make_excel(frame,shortlist):
+    buf=io.BytesIO()
+    with pd.ExcelWriter(buf,engine="openpyxl") as writer:
+        for sheet,data in (("V4 Master Report",frame),("Buy Shortlist",shortlist)):
+            excel=data.copy()
+            for col in excel.columns:
+                if isinstance(excel[col].dtype,pd.DatetimeTZDtype) or col in {"Last Tick Time","Receive Time","Last Trade Time","Last Candle Time"}:
+                    excel[col]=excel[col].astype(str)
+            excel.to_excel(writer,sheet_name=sheet,index=False)
+    return buf.getvalue()

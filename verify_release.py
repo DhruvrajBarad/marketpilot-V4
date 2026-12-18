@@ -28,5 +28,6 @@ from mp_v4_freshness import evaluate_tick, candle_matches_fresh_trade
 from mp_v4_oneclick import OneClickReport, build_universe, full_report
 from mp_v4_auto_analysis import AutoAnalysisController, AutoAnalysisRun
 from mp_v4_analysis_core import integrated_score_v3, master_score_v4
+from mp_v4_trade_report import levels, build_shortlist, historical_shortlist, make_excel
 from mp_v4_auto_ui import render_master_report
 print("Helper imports: OK")

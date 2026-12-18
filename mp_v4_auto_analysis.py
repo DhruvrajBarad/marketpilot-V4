@@ -391,7 +391,7 @@ class AutoAnalysisRun:
                     if holding or not cached or any(cached.get(p.title()+" Status")!=states[p] for p in PARTS):
                         cached=score_row(tech,research_entry,now,holding)
                     base.update(cached)
-                    for name in ("Price","Signal","RSI","ADX","EMA20","EMA50","Volume Ratio","Entry","Stop Loss","Target 1","Target 2","Risk Reward","Market Trend","Daily Confirmation"):
+                    for name in ("Price","Signal","RSI","ADX","EMA20","EMA50","Volume Ratio","ATR","Entry","Stop Loss","Stop Loss 1","Stop Loss 2","Target 1","Target 2","Risk Reward","Market Trend","Daily Confirmation"):
                         base[name]=tech.get(name)
                     base["Analysis Status"]="COMPLETE" if base["_rankable"] else "TECHNICAL READY / RESEARCH PENDING"
             output.append(base)
