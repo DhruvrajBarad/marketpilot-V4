@@ -5,14 +5,20 @@ import streamlit as st
 from mp_v4_trade_report import make_excel, SHORTLIST_COLUMNS, historical_shortlist
 
 PRIMARY=["Rank","Exchange","Symbol","Mode","Report Type","Trading Date","LTP","Technical /10","Fundamental /10","News /10","Sector /10",
-         "AI Consistency /10","Common Score /100","Data Coverage %","Recommendation","Analysis Status",
+         "Common Score /100","Data Coverage %","Data Confidence /100","Recommendation","Trade Confirmation","Liquidity Status","Event Risk","Analysis Status",
          "Trade Age (s)","Data Source","Entry","Target 1","Target 2","Stop Loss 1","Stop Loss 2","Risk Reward"]
 DIAGNOSTICS=["Exchange","Constituent","Symbol","Token","Mapping Status","LTP","Last received LTP",
              "Last Tick Time","Receive Time","Last Trade Time","Last Candle Time","Tick Age (s)",
              "Receive Age (s)","Trade Age (s)","Analysis trade age (s)","Candle start age (s)","Analyzed At IST",
              "Feed Status","History Status","Analysis Status","Research attempted components",
              "Data Source","Trading Date","Session End IST","Calendar Source","Fundamental Status","News Status","Sector Status","Fundamental source",
-             "Fundamental retrieved","Reporting period","Provider update time","News latest publication","News sources","Sector method"]
+             "Fundamental retrieved","Reporting period","Provider update time","News latest publication","News method","FinBERT Headlines","Eligible News Headlines","News sources","Sector method","Filing Published","Filing URL","Filing Evidence","Financial Model","Piotroski F-Score",
+             "ROE","ROCE","Revenue YoY","Profit YoY","Revenue QoQ","Profit QoQ","Promoter Holding %","Pledged %","GNPA %","NNPA %","NIM %","Capital Adequacy %",
+             "Zerodha P/E","Zerodha P/B","Sector median Zerodha P/E","Sector median Zerodha P/B","Relative Zerodha P/E","Relative Zerodha P/B",
+             "RVOL","RVOL Basis","Candle Finality","5m Trend","15m Trend","Hourly Trend","Daily Trend","Weekly Trend","Timeframe Confirmation",
+             "Market Regime","Market Breadth %","Breadth Coverage %","Average Traded Value","Bid Ask Spread (bps)","Depth Imbalance","Momentum 1M %","Momentum 3M %","Momentum 6M %","Momentum 12M %","Risk Adjusted Momentum","Relative Momentum 6M %","Relative Momentum 12M %","Corporate Action Status","Event Evidence",
+             "Historical Sample Size","Historical T1 Hit %","Historical T2 Hit %","Historical SL1 Hit %","Historical SL2 Hit %","Historical Profit Factor","Historical Drawdown %","Historical Avg Holding Bars","Validation Status",
+             "Replay Sample Size","Replay Signals","Replay No Entry","Replay Excluded","Replay T1 Hit %","Replay T2 Hit %","Replay SL1 Hit %","Replay SL2 Hit %","Replay T1 95% CI Low","Replay T1 95% CI High","Replay T2 95% CI Low","Replay T2 95% CI High","Replay Window Start","Replay Window End","Replay Model","Replay Status"]
 
 def saved_report(service,api_key,access,mode):
     if not service.cache or not api_key or not access:return
@@ -40,7 +46,7 @@ def render_master_report(service,api_key,access,mode):
         st.info(f"{mode} selected. Click Generate V4 Report to switch from {current.mode}. Previous mode's results are hidden.")
         return
     timeframe="1-day candles" if mode=="Swing" else "15-minute candles + daily trend confirmation"
-    st.caption(f"{mode} report · {timeframe}")
+    st.caption(f"V4.2 · {mode} report · {timeframe}")
     a,b,c=st.columns([1,2,1])
     exchange=a.selectbox("Exchange",["Both","NSE","BSE"],key="mp_report_exchange")
     search=b.text_input("Search symbol or constituent code",key="mp_report_search").strip().upper()
@@ -115,9 +121,18 @@ def render_master_report(service,api_key,access,mode):
                        "V4 Score /100":st.column_config.NumberColumn("V4 Score /100",format="%.1f"),
                        "R:R T1":st.column_config.NumberColumn("Reward/Risk T1",format="%.2f"),
                        "R:R T2":st.column_config.NumberColumn("Reward/Risk T2",format="%.2f")})
+    with st.expander("Signal validation and research evidence"):
+        st.caption("Forward archive uses first actually observed ranked signal per symbol, mode, session and report phase. Minimum 20 resolved observations per symbol before hit rates are shown. Gross hypothetical outcomes; no brokerage or taxes. No future data is used to create the original signal.")
+        st.caption("Replay columns: technical-only retrospective results from completed Zerodha candles, shown as soon as actual historical entries resolve. Samples below 20 are exploratory; confidence intervals, no-entry and excluded counts are in the full report. These are not historical V4 signal outcomes.")
+        aggregate=getattr(run,"stats_cache",({},{}))[1]
+        if aggregate:
+            st.write({"Resolved observations":aggregate.get("Historical Sample Size",0),"T1 hit rate %":aggregate.get("Historical T1 Hit %"),"T2 hit rate %":aggregate.get("Historical T2 Hit %"),"SL2 hit rate %":aggregate.get("Historical SL2 Hit %")})
+        from mp_v42_finbert import model_status
+        st.caption("News model: "+model_status())
+        st.caption("Automatic public NSE/BSE sources use cached evidence and may be blocked or incomplete. Missing financial facts remain unavailable. FinBERT ONNX is the default; failed model inference is not replaced by rules. Data confidence is not profit probability.")
     with st.expander("How to interpret the shortlist"):
         tight,wide=("1","1.5") if mode=="Intraday" else ("1.5","2")
-        st.write(f"Buy Price is the analyzed candle close (indicative reference, not an order). SL1 uses {tight} × ATR below entry; SL2 uses {wide} × ATR or the lower support-buffer level. SL1 and SL2 are alternative invalidation levels, not two simultaneous stops. Targets are 2R and 3R relative to SL2; these are scenarios, not price forecasts.")
+        st.write(f"Buy Price is the analyzed candle close (indicative reference, not an order). SL1 uses {tight} × ATR below entry; SL2 uses {wide} × ATR or the lower support-buffer level. SL1 and SL2 are alternative invalidation levels, not two simultaneous stops. Targets begin at 2R and 3R relative to SL2. T1 may be capped below measured resistance; T2 then requires a breakout. Entry range and risk are checked. These are scenarios, not forecasts.")
         st.write("BUY WATCH is not a confirmed entry. PRICE MOVED, STOP REGION and TARGET REGION flag setups for reassessment. Missing/invalid levels are blank. Recheck liquidity, market conditions and actual exchange tick-size before using any level. A stop is not a guaranteed execution price.")
         st.write("Intraday signals are intraday research; Swing signals use a longer daily timeframe. Report scores and targets are not a guarantee of returns. No automated trades.")
         st.markdown("[SEBI Investor: factors to consider before investing](https://investor.sebi.gov.in/investment-thingsbeforeinv.html)")

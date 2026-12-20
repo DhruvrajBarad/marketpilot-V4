@@ -16,7 +16,7 @@ if failures:
     print("Missing or mixed release files:", ", ".join(failures))
     sys.exit(1)
 print("Release:", manifest["release"], "— source checksums match.")
-missing = [m for m in ("pandas","numpy","streamlit","kiteconnect","requests","yfinance","openpyxl","cryptography","dotenv","exchange_calendars") if importlib.util.find_spec(m) is None]
+missing = [m for m in ("pandas","numpy","streamlit","kiteconnect","requests","yfinance","openpyxl","cryptography","dotenv","exchange_calendars","onnxruntime","tokenizers","huggingface_hub") if importlib.util.find_spec(m) is None]
 if missing:
     print("Runtime dependencies not installed:", ", ".join(missing))
     print("Install requirements.txt before running Streamlit.")
@@ -33,4 +33,12 @@ from mp_v4_session import TradingCalendar
 from mp_v4_disk_cache import DiskCache
 from mp_v4_postmarket import PostMarketRun
 from mp_v4_auto_ui import render_master_report
+from mp_v41_research import enrich_technical, news_assessment
+from mp_v41_fundamental import assess
+from mp_v41_filings import financial_record, parse_xbrl
+from mp_v41_signal_validation import SignalArchive, walk_forward
+from mp_v41_technical_baseline import technical_records, cached_baseline
+from mp_v42_exchange import ExchangeSources
+from mp_v42_finbert import load_finbert
+from mp_v42_replay import replay
 print("Helper imports: OK")

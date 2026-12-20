@@ -119,7 +119,7 @@ class AutoTests(unittest.TestCase):
     def test_first_trade_starts_pipeline_and_enriches_both(self):
         m=Fake();m.ticks={}
         r=run_factory(m)
-        with patch.object(core,"fundamental_assessment_v3",return_value=FUND),patch.object(core,"fetch_comprehensive_news",return_value=[{"title":"profit growth","source":"Example","published":"x"}]),patch.object(core,"sector_assessment_for_stock",return_value=SECTOR):
+        with patch.object(core,"fundamental_assessment_v3",return_value=FUND),patch.object(core,"fetch_comprehensive_news",return_value=[{"title":"ABC profit rises","source":"Example","Published UTC":NOW.isoformat()}]),patch.object(core,"sector_assessment_for_stock",return_value=SECTOR),patch("mp_v41_research._finbert",return_value=lambda text,**kw:[{"label":"positive","score":.95}]):
             r.start()
             try:
                 time.sleep(.15)
@@ -137,7 +137,7 @@ class AutoTests(unittest.TestCase):
     def test_quiet_constituent_enriched_without_false_rank(self):
         m=Fake();m.ticks={1:tick(NOW)}
         r=run_factory(m)
-        with patch.object(core,"fundamental_assessment_v3",return_value=FUND),patch.object(core,"fetch_comprehensive_news",return_value=[{"title":"profit growth","source":"Example","published":"x"}]),patch.object(core,"sector_assessment_for_stock",return_value=SECTOR):
+        with patch.object(core,"fundamental_assessment_v3",return_value=FUND),patch.object(core,"fetch_comprehensive_news",return_value=[{"title":"ABC profit rises","source":"Example","Published UTC":NOW.isoformat()}]),patch.object(core,"sector_assessment_for_stock",return_value=SECTOR),patch("mp_v41_research._finbert",return_value=lambda text,**kw:[{"label":"positive","score":.95}]):
             r.start()
             try:
                 deadline=time.monotonic()+8

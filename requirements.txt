@@ -8,3 +8,7 @@ openpyxl>=3.1
 kiteconnect>=5.0.1
 cryptography>=42.0
 exchange-calendars>=4.5,<5
+
+onnxruntime>=1.18,<2
+tokenizers>=0.20,<1
+huggingface-hub>=0.26,<2

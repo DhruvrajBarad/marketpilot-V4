@@ -15,9 +15,9 @@ from test_oneclick import Manager,master,NSE,BSE
 CLOSED=datetime(2026,12,18,16,0,tzinfo=IST)
 CAL=TradingCalendar(library=False)
 
-def intraday(session):
-    idx=pd.DatetimeIndex([pd.Timestamp(d).tz_localize(IST)+pd.Timedelta(hours=9,minutes=15+15*n)
-                         for d in pd.bdate_range(end=str(session.day),periods=4) for n in range(25)])
+def intraday(session,minutes=15):
+    idx=pd.DatetimeIndex([pd.Timestamp(d).tz_localize(IST)+pd.Timedelta(hours=9,minutes=15+minutes*n)
+                         for d in pd.bdate_range(end=str(session.day),periods=4) for n in range(375//minutes)])
     c=80+np.arange(len(idx))*.2+np.sin(np.arange(len(idx))/3)*.8
     return pd.DataFrame({"Open":c-.2,"High":c+1,"Low":c-1,"Close":c,"Volume":10000+np.arange(len(idx))*10},index=idx)
 
@@ -25,7 +25,7 @@ def factory(mode="Swing",cache=None,now=CLOSED,calls=None):
     m=pd.DataFrame([{"instrument_token":1,"exchange":"NSE","tradingsymbol":"ABC","name":"ABC"}])
     def fetch(a,b,t,days,interval):
         if calls is not None:calls.append(interval)
-        return daily(CLOSED+timedelta(days=1)) if interval=="day" else intraday(CAL.completed(CLOSED))
+        return daily(CLOSED+timedelta(days=1)) if interval=="day" else intraday(CAL.completed(CLOSED),5 if interval=="5minute" else 15)
     r=PostMarketRun(Fake(),"key","access",m,m,mode,CAL,now_fn=lambda:now,history_fn=fetch,cache=cache)
     r.research[1]=research(now)
     return r
@@ -71,11 +71,11 @@ class PostTests(unittest.TestCase):
     def test_price_cache_read_after_restart_and_mode_reuse(self):
         with TemporaryDirectory() as tmp:
             calls=[];r=factory("Intraday",DiskCache(tmp),calls=calls);r._post_one(1)
-            self.assertEqual(calls,["day","15minute"])
+            self.assertEqual(calls,["day","15minute","5minute"])
             r=factory("Intraday",DiskCache(tmp),calls=calls);r._post_one(1)
-            self.assertEqual(calls,["day","15minute"])
+            self.assertEqual(calls,["day","15minute","5minute"])
             r=factory("Swing",DiskCache(tmp),calls=calls);r._post_one(1)
-            self.assertEqual(calls,["day","15minute"])
+            self.assertEqual(calls,["day","15minute","5minute"])
     def test_missing_session_not_ranked(self):
         r=factory();r.history_fn=lambda *args,**kwargs:daily(CLOSED)
         with self.assertRaises(ValueError):r._post_one(1)

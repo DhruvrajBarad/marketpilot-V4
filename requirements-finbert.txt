@@ -1,0 +1,4 @@
+# FinBERT ONNX CPU dependencies are included in requirements.txt.
+onnxruntime>=1.18,<2
+tokenizers>=0.20,<1
+huggingface-hub>=0.26,<2

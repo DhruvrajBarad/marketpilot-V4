@@ -1,4 +1,8 @@
-# MarketPilot V4 — Automatic Live + Post Market Master Report
+# MarketPilot V4.2 — Automatic Exchange Research · Live + Post Market Master Report
+
+**V4.2:** [V42_AUTOMATIC_RESEARCH_GU.md](V42_AUTOMATIC_RESEARCH_GU.md) માં automatic NSE/BSE evidence, default FinBERT ONNX અને historical replay સમજાવ્યાં છે. જૂની V4.1 સૂચનાઓ કરતાં V4.2 માર્ગદર્શન પ્રાથમિક છે.
+
+**નવી આવૃત્તિ:** નવા evidence gates, mode-specific score, તમામ research factors અને offline validation માટે [V41_RESEARCH_GU.md](V41_RESEARCH_GU.md) વાંચો. નીચેની setup અને Live/Post Market workflow યથાવત્ છે.
 
 આ releaseમાં **ફક્ત એક V4 Master Report સ્ક્રીન** છે. અગાઉના Market Scanner, V3 Integrated Analysis, Live Data, Single Stock + AI, Sector Strength, Risk Calculator, Backtesting, Trading Journal અને Guide tabs કાઢી નાખવામાં આવ્યા છે. Technical, Fundamental, News, Sector, rule-based AI consistency તથા internal integrated-coverage calculation backendમાં ચાલુ છે. જૂની આવૃત્તિની ZIP અલગ રાખવામાં આવી છે.
 
@@ -38,7 +42,7 @@ V4 reportના વર્તમાન LIVE, COMPLETE, fully ranked અને exa
 - Buy Price = selected-modeની analysed candleનો close; તે ચોક્કસ execution ભાવ નહીં, એક reference છે. Latest trade LTP અને તેની IST timestamp અલગ છે. Trade, quote અને receive timestamps માટે 60 seconds inclusive rule લાગુ છે.
 - Intraday: 15-minute candles અને daily trend confirmation; SL1 = 1 ATR, SL2 = ઓછામાં ઓછું 1.5 ATR અથવા supportથી 0.15 ATR નીચે, જો lower support હોય.
 - Swing: daily candles; SL1 = 1.5 ATR, SL2 = ઓછામાં ઓછું 2 ATR અથવા supportથી 0.15 ATR નીચે, જો lower support હોય.
-- R = Buy Price − SL2. Target 1 = Buy Price + 2R અને Target 2 = Buy Price + 3R. SL1 tight અને SL2 wider alternative છે; બંનેને એકસાથે order તરીકે ન લેવું. ₹0.01 precision માત્ર report માટે છે, actual exchange tick-size અથવા order validation નહીં.
+- R = Buy Price − SL2. શરૂઆતનાં scenarios 2R અને 3R છે. નજીકનું resistance હોય તો T1 તેની નીચે cap થાય; T2 breakout પર આધારિત છે. SL1 tight અને SL2 wider alternative છે; બંનેને એકસાથે order તરીકે ન લેવું. ₹0.01 precision માત્ર report માટે છે, actual exchange tick-size અથવા order validation નહીં.
 - Risk per Share (SL2), Reward/Risk T1 & T2, V4 Score, Report IST, Mode અને Plan Status પણ દેખાય છે. BUY WATCHમાં confirmation pending; LTP entryથી 0.25 ATR કરતાં વધારે દૂર હોય તો PRICE MOVED, SL1 સુધી નીચે કે T1 સુધી ઉપર પહોંચી જાય તો reassessment warning. Invalid / nonpositive / unavailable levels blank, fabricated values નહીં.
 - LIVE socket disconnected હોય ત્યારે **LAST VALIDATED** shortlist માત્ર આ જ authenticated active runના અગાઉના ranked reportમાંથી મળે છે. તે snapshotનો LTP/Trade IST/Report IST જાળવે છે, દરેક row પર HISTORICAL ONLY status છે; તે current BUY signal નથી. Fresh market દરમિયાન historical fallback નહીં. જો prior validated shortlist ન હોય (first login, Stop, server restart, નવા mode અથવા generation), તો historical shortlist ખાલી છે. LIVE in-memory fallback separately remains historical; latest ranked report also checkpoints to SQLite as described above.
 - Targets volatility આધારિત scenarios છે, સફળતાની શક્યતા કે return guarantee નથી. Price gap, slippage, liquidity, market announcements, actual lot/tick-size અને વ્યક્તિગત risk limits independent રીતે ધ્યાનમાં લેવા જરૂરી છે. Stop price એ guaranteed execution ન હોય. Brokerage/taxes અથવા order execution આ reportમાં ગણાતા નથી.
@@ -46,10 +50,10 @@ V4 reportના વર્તમાન LIVE, COMPLETE, fully ranked અને exa
 
 ## આ ગણતરીઓ અને મર્યાદા
 
-- V4 weights: Technical 30%, Fundamental 25%, News 20%, Sector 15%, rule-based consistency 10%. V3 calculation internal coverage check તરીકે રહે છે, કોઈ separate V3 report/column નથી. Full rank requires available research components and gate V4 coverage >=70%, integrated coverage >=80%.
+- V4.1 weights (Technical/Fundamental/Sector/News): Intraday 55/10/20/15%; Swing 30/35/25/10%. Rule-based consistency અને liquidity/event risk અલગ gates છે. V3 calculation internal coverage check તરીકે રહે છે, કોઈ separate V3 report/column નથી. Full rank requires available research components and gate V4 coverage >=70%, integrated coverage >=80%.
 - Price/candles Zerodha-only. Swing fresh daily OHLCV; Intraday 15-minute aggregation over actual WebSocket 1-minute candles (forming candle partial હોઈ શકે). Historical prices warm-up/sector/index confirmation માટે છે, live તરીકે રજૂ નથી થતા.
-- Fundamentals provider reporting data (yfinance), original provider update timestamp may not exist. News targeted RSS / keyword-based assessment, publication/source metadata; independent factual verification not implied. Sector/broad index uses completed Zerodha history. No per-stock automatic generative AI or order recommendations beyond the rule-based score classifications.
-- Internal caches: fundamentals 6h, news 30m, sector 1h; failures retried after 5min. No API health background monitor. Workers start/continue while the Streamlit process and authorised market session are running. Steamlit server sleep/restart stops the process. A valid token cannot bypass broker daily login requirements.
+- Official filing manifests / conservative XBRL parsing preferred; yfinance fundamental-only fallback clearly marked. Financial reporting period, provider update when available, and retrieval time separate. News identity, timestamp, source, event and context/negation rules; default cached FinBERT ONNX model; no silent rules fallback. Independent factual verification not implied. Sector/broad index uses completed Zerodha history. No per-stock automatic generative AI or order recommendations beyond the rule-based score classifications.
+- Internal caches: fundamentals 6h, news 15m, sector 1h; failures retried after 5min. No API health background monitor. Workers start/continue while the Streamlit process and authorised market session are running. Steamlit server sleep/restart stops the process. A valid token cannot bypass broker daily login requirements.
 - Full universe report row generation is immediate after mapping, but obtaining history and external research for ~1000 stocks takes time. Not guaranteed that all constituents simultaneously have fresh ticks and complete research; unranked rows stay in the same report with explicitly unavailable status. No fabricated scores, no Yahoo price fallback.
 - Actual BSE count depends on official snapshot (500–501 allowed). NSE and BSE listings with the same trading symbol are separate exchange instruments. Unmapped/ambiguous rows are reported without substitution.
 

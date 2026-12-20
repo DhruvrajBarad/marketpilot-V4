@@ -13,6 +13,10 @@ SHORTLIST_COLUMNS=[
     "Exchange","Symbol","LTP","Recommendation","Buy Price","Target Price 1","Target Price 2",
     "Stop Loss 1","Stop Loss 2","LTP Type","Trading Date","Session End IST","Last Trade IST","Report IST","Mode","V4 Score /100",
     "Risk / Share (SL2)","R:R T1","R:R T2","Plan Status",
+    "Entry Low","Entry High","Data Confidence /100","Trade Confirmation","Liquidity Status","Event Risk",
+    "Risk Adjusted Momentum","RVOL","Level Status","Historical Sample Size","Historical T1 Hit %","Historical T2 Hit %",
+    "Historical SL1 Hit %","Historical SL2 Hit %","Validation Status","Target Method",
+    "Replay Sample Size","Replay T1 Hit %","Replay T2 Hit %","Replay SL1 Hit %","Replay SL2 Hit %","Replay T1 95% CI Low","Replay T1 95% CI High","Replay Status",
 ]
 
 def number(value):
@@ -22,7 +26,7 @@ def number(value):
     except (ValueError,TypeError,OverflowError):
         return None
 
-def levels(close,atr,support,mode):
+def levels(close,atr,support,mode,resistance=None):
     """Entry reference and 2R/3R scenarios from the wider protective stop.
     The two stops are alternatives, not simultaneous orders. Prices are indicative
     to paise precision, not exchange tick-size validated.
@@ -37,9 +41,15 @@ def levels(close,atr,support,mode):
     if not all(math.isfinite(v) for v in (entry,stop1,stop2)) or not 0<stop2<stop1<entry: return {}
     risk=round(entry-stop2,2)
     t1=round(entry+2*risk,2); t2=round(entry+3*risk,2)
+    resistance=number(resistance)
+    method="2R / 3R SCENARIOS"
+    if resistance is not None and entry<resistance<t1+.15*atr:
+        t1=min(t1,round(resistance-.15*atr,2))
+        method="T1 BELOW RESISTANCE / T2 CONDITIONAL ON BREAKOUT"
+    if not entry<t1<t2:return {}
     if not all(math.isfinite(v) for v in (t1,t2,risk)) or not entry<t1<t2: return {}
     return {"Entry":entry,"Stop Loss":stop2,"Stop Loss 1":stop1,"Stop Loss 2":stop2,
-            "Target 1":t1,"Target 2":t2,"Risk Reward":round((t1-entry)/risk,2)}
+            "Target 1":t1,"Target 2":t2,"Target Method":method,"Risk Reward":round((t1-entry)/risk,2)}
 
 def ist_string(value):
     try:
@@ -90,7 +100,7 @@ def build_shortlist(frame,mode,now,post=False):
                      "Recommendation":row["Recommendation"],"Mode":mode,"LTP Type":"LAST CLOSE" if post else "LIVE",
                      "Trading Date":row.get("Trading Date") if post else now.date().isoformat(),"Session End IST":row.get("Session End IST") if post else "",
                      "Last Trade IST":ist_string(row.get("Last Trade Time")),"Report IST":ist_string(now),
-                     "V4 Score /100":score,**plan})
+                     "V4 Score /100":score,**plan,**{name:row.get(name) for name in SHORTLIST_COLUMNS[SHORTLIST_COLUMNS.index("Plan Status")+1:]}})
     return pd.DataFrame(rows,columns=SHORTLIST_COLUMNS)
 
 def historical_shortlist(frame):

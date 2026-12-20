@@ -9,6 +9,8 @@ import pandas as pd
 from mp_v4_quality import utc_now, corroboration
 from mp_v4_evidence import provider_dates
 from mp_v4_trade_report import levels
+from mp_v41_fundamental import snapshot,assess
+from mp_v41_research import WEIGHTS,enrich_technical,news_assessment,momentum
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
 def _india_now():
@@ -75,109 +77,30 @@ def get_financial_statement_snapshot(ticker: str):
         a_bal = getattr(obj, "balance_sheet", pd.DataFrame())
         q_cf = getattr(obj, "quarterly_cashflow", pd.DataFrame())
         a_cf = getattr(obj, "cashflow", pd.DataFrame())
-        income = q_inc if q_inc is not None and not q_inc.empty else a_inc
-        balance = q_bal if q_bal is not None and not q_bal.empty else a_bal
-        cashflow = q_cf if q_cf is not None and not q_cf.empty else a_cf
-        is_quarterly = income is q_inc
-        revenue = _statement_value(income, ["Total Revenue", "Operating Revenue", "Revenue"])
-        net_income = _statement_value(income, ["Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"])
-        operating_income = _statement_value(income, ["Operating Income", "EBIT"])
-        interest_expense = _statement_value(income, ["Interest Expense", "Interest Expense Non Operating"])
-        eps = _statement_value(income, ["Diluted EPS", "Basic EPS"])
-        total_debt = _statement_value(balance, ["Total Debt", "Long Term Debt And Capital Lease Obligation"])
-        equity = _statement_value(balance, ["Stockholders Equity", "Total Equity Gross Minority Interest", "Common Stock Equity"])
-        current_assets = _statement_value(balance, ["Current Assets"])
-        current_liabilities = _statement_value(balance, ["Current Liabilities"])
-        cash = _statement_value(balance, ["Cash Cash Equivalents And Short Term Investments", "Cash And Cash Equivalents"])
-        free_cash_flow = _statement_value(cashflow, ["Free Cash Flow"])
-        if free_cash_flow is None:
-            op_cf = _statement_value(cashflow, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities"])
-            capex = _statement_value(cashflow, ["Capital Expenditure", "Capital Expenditures"])
-            if op_cf is not None and capex is not None:
-                free_cash_flow = op_cf + capex  # capex is normally negative in provider statements
-        prior_revenue = _statement_value(income, ["Total Revenue", "Operating Revenue", "Revenue"], 4 if is_quarterly and len(income.columns) >= 5 else 1)
-        prior_profit = _statement_value(income, ["Net Income", "Net Income Common Stockholders", "Net Income Continuous Operations"], 4 if is_quarterly and len(income.columns) >= 5 else 1)
-        revenue_growth_stmt = (revenue / prior_revenue - 1) if revenue is not None and prior_revenue not in (None, 0) else None
-        profit_growth_stmt = (net_income / prior_profit - 1) if net_income is not None and prior_profit not in (None, 0) else None
-        period = str(income.columns[0]) if income is not None and not income.empty else "Not reported"
-        return {
-            "Revenue": revenue, "Net Income": net_income, "Operating Income": operating_income,
-            "EPS": eps, "Total Debt": total_debt, "Equity": equity,
-            "Current Assets": current_assets, "Current Liabilities": current_liabilities,
-            "Cash": cash, "Free Cash Flow": free_cash_flow, "Interest Expense": interest_expense,
-            "Statement Revenue Growth": revenue_growth_stmt, "Statement Profit Growth": profit_growth_stmt,
-            "Retrieved UTC": utc_now(), "Statement Period": period, "Statement Basis": "Quarterly" if is_quarterly else "Annual / latest available",
-            "ROCE Estimate": (operating_income / (total_debt + equity - (cash or 0))) if all(safe_number(x) is not None for x in (operating_income, total_debt, equity)) and (total_debt + equity - (cash or 0)) > 0 else None,
-            "Interest Coverage Estimate": (operating_income / abs(interest_expense)) if safe_number(operating_income) is not None and safe_number(interest_expense) not in (None, 0) else None,
-            "Current Ratio Statement": (current_assets / current_liabilities) if safe_number(current_assets) is not None and safe_number(current_liabilities) not in (None, 0) else None,
-        }
+        return {**snapshot(q_inc,a_inc,q_bal,a_bal,q_cf,a_cf),"Retrieved UTC":utc_now()}
     except Exception as exc:
         return {"_error": str(exc)}
 
-def fundamental_assessment_v3(ticker: str):
-    info = get_fundamental_profile(ticker) or {}
-    stmt = get_financial_statement_snapshot(ticker) or {}
-    if not info and not stmt:
-        return {"Available": False, "Score": None, "Coverage": 0, "Rating": "Unavailable", "Metrics": {}, "Notes": ["No fundamental data returned."]}
-    sector = str(info.get("sector", "")).lower()
-    is_financial = any(x in sector for x in ["financial", "bank"])
-    roe = safe_number(info.get("returnOnEquity"))
-    margin = safe_number(info.get("profitMargins"))
-    rev_growth = safe_number(stmt.get("Statement Revenue Growth"))
-    if rev_growth is None: rev_growth = safe_number(info.get("revenueGrowth"))
-    profit_growth = safe_number(stmt.get("Statement Profit Growth"))
-    if profit_growth is None: profit_growth = safe_number(info.get("earningsGrowth"))
-    debt_equity = safe_number(info.get("debtToEquity"))
-    current_ratio = safe_number(stmt.get("Current Ratio Statement"))
-    if current_ratio is None: current_ratio = safe_number(info.get("currentRatio"))
-    roce = safe_number(stmt.get("ROCE Estimate"))
-    fcf = safe_number(stmt.get("Free Cash Flow"))
-    interest_cover = safe_number(stmt.get("Interest Coverage Estimate"))
-    metrics = {
-        "ROE": roe, "ROCE (estimated)": roce, "Net profit margin": margin,
-        "Revenue growth": rev_growth, "Net profit growth": profit_growth,
-        "Debt / Equity": debt_equity, "Current ratio": current_ratio,
-        "Interest coverage (estimated)": interest_cover, "Free cash flow": fcf,
-        "Trailing P/E": safe_number(info.get("trailingPE")), "Forward P/E": safe_number(info.get("forwardPE")),
-        "Price / Book": safe_number(info.get("priceToBook")), "Dividend yield": safe_number(info.get("dividendYield")),
-        "Market capitalisation": safe_number(info.get("marketCap")), "EPS (latest statement)": safe_number(stmt.get("EPS")),
-        "Latest revenue": safe_number(stmt.get("Revenue")), "Latest net income": safe_number(stmt.get("Net Income")),
-        "Total debt (statement)": safe_number(stmt.get("Total Debt")), "Shareholders equity (statement)": safe_number(stmt.get("Equity")),
-        "Cash and equivalents (statement)": safe_number(stmt.get("Cash")),
-        "Promoter holding": None, "Pledged shares": None,
-    }
-    # Each check contributes points only when its underlying metric is valid.
-    checks = []
-    def add_check(name, value, weight, scorer):
-        number = safe_number(value)
-        if number is not None:
-            checks.append((name, number, float(weight), float(scorer(number))))
-    add_check("ROE", roe, 1.5, lambda x: 1.5 if x >= .15 else .75 if x >= .08 else 0)
-    add_check("ROCE", roce, 1.5, lambda x: 1.5 if x >= .15 else .75 if x >= .08 else 0)
-    add_check("Profit margin", margin, 1.0, lambda x: 1.0 if x >= .12 else .5 if x > 0 else 0)
-    add_check("Revenue growth", rev_growth, 1.0, lambda x: 1.0 if x >= .10 else .5 if x > 0 else 0)
-    add_check("Profit growth", profit_growth, 1.0, lambda x: 1.0 if x >= .10 else .5 if x > 0 else 0)
-    if not is_financial:
-        add_check("Debt/equity", debt_equity, 1.0, lambda x: 1.0 if x <= 50 else .5 if x <= 100 else 0)
-        add_check("Current ratio", current_ratio, .75, lambda x: .75 if x >= 1.5 else .375 if x >= 1 else 0)
-        add_check("Interest coverage", interest_cover, .75, lambda x: .75 if x >= 3 else .375 if x >= 1.5 else 0)
-    add_check("Free cash flow", fcf, .75, lambda x: .75 if x > 0 else 0)
-    available_weight = sum(x[2] for x in checks)
-    earned_points = sum(x[3] for x in checks)
-    max_weight = 6.75 if is_financial else 9.25
-    # Normalize to 10 using only available evidence; coverage separately penalizes sparse data.
-    score = round(float(np.clip(earned_points / available_weight * 10, 0, 10)), 1) if available_weight > 0 else None
-    coverage = round(float(np.clip(available_weight / max_weight * 100, 0, 100)), 1)
-    rating = "Strong" if score is not None and score >= 7.5 else "Moderate" if score is not None and score >= 5 else "Weak / Review" if score is not None else "Unavailable"
-    notes = [f"Financial statement period: {stmt.get('Statement Period', 'N/A')} ({stmt.get('Statement Basis', 'N/A')}).",
-             "ROCE and interest coverage are estimates derived from provider statement line items; validate against filed results.",
-             "Promoter holding and pledged-share data are not assumed when unavailable; check NSE/BSE shareholding filings.",
-             f"Fundamental data coverage: {coverage}% ({available_weight:.2f}/{max_weight:.2f} weighted metric points)."]
-    if stmt.get("_error"):
-        notes.append("Statement provider issue: " + str(stmt["_error"])[:180])
-    return {"Available": score is not None, "Score": score, "Coverage": coverage, "Rating": rating,
-            "Metrics": metrics, "Profile": info, "Statements": stmt, "Notes": notes, "Financial Sector": is_financial,
-            "Data Source": "Yahoo Finance / yfinance (external research)", "Retrieved UTC": info.get("Retrieved UTC"), "Statement Period": stmt.get("Statement Period"), "Provider Updated Time": None, "Provider Most Recent Quarter": info.get("mostRecentQuarter"), "Provenance": provider_dates(info, stmt)}
+def fundamental_assessment_v3(ticker: str,official=None):
+    metrics,score,coverage,model=assess({}, {}, official)
+    if official and coverage>=70 and official.get("sector"):
+        info={"sector":official.get("sector"),"industry":official.get("industry"),"shortName":official.get("company_name")}
+        stmt={}
+    else:
+        info=get_fundamental_profile(ticker) or {}
+        stmt=get_financial_statement_snapshot(ticker) or {}
+        metrics,score,coverage,model=assess(info,stmt,official)
+    return {"Available":score is not None,"Score":score,"Coverage":coverage,"Metrics":metrics,
+            "Profile":{**info,**({"sector":official.get("sector") or info.get("sector")} if official else {})},
+            "Statements":stmt,"Financial Model":model,
+            "Data Source":("Official exchange filing / XBRL evidence"+(" + external research" if stmt else "") if official else "Yahoo Finance / yfinance (external research)"),
+            "Retrieved UTC":info.get("Retrieved UTC") or stmt.get("Retrieved UTC"),
+            "Statement Period":official.get("period") if official else stmt.get("Statement Period"),
+            "Provider Updated Time":official.get("published_at") if official else None,"Filing Published":official.get("published_at") if official else None,
+            "Filing URL":official.get("source_url") if official else None,
+            "Filing Evidence":official.get("source_state") if official else "UNAVAILABLE",
+            "Filing Facts Count":sum(number is not None for k,number in (official or {}).items() if k in {"roe","roce","profit_margin","revenue_growth_yoy","profit_growth_yoy","equity","debt","eps_ttm","net_income","revenue","gnpa_pct","nnpa_pct","capital_adequacy_pct"}),
+            "Provenance":provider_dates(info,stmt)}
 
 def fetch_comprehensive_news(symbol: str, company_name: str = "", limit: int = 24, query_limit: int = 6):
     """Retrieve accessible Google News RSS headlines/snippets from multiple targeted queries."""
@@ -188,7 +111,7 @@ def fetch_comprehensive_news(symbol: str, company_name: str = "", limit: int = 2
     collected, seen = [], set()
     import xml.etree.ElementTree as ET
     for query in queries[:query_limit]:
-        url = "https://news.google.com/rss/search?q=" + quote_plus(query + " when:90d") + "&hl=en-IN&gl=IN&ceid=IN:en"
+        url = "https://news.google.com/rss/search?q=" + quote_plus(query + " when:14d") + "&hl=en-IN&gl=IN&ceid=IN:en"
         try:
             import requests
             response = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (compatible; MarketPilotResearch/3.0)"}, timeout=12)
@@ -354,7 +277,7 @@ def add_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     df["Fib_618"] = swing_high - (swing_high - swing_low) * 0.618
     return df
 
-def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNOWN", raw_override=None, daily_override=None, *, history_provider=None, now_fn=_india_now, open_fn=None, health_provider=None, include_chart=True):
+def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNOWN", raw_override=None, daily_override=None, *, history_provider=None, now_fn=_india_now, open_fn=None, health_provider=None, include_chart=True, five_override=None):
     ticker = symbol.strip().upper()
     if ticker.endswith(".NS") or ticker.endswith(".BO"):
         ticker = ticker.rsplit(".", 1)[0]
@@ -380,6 +303,7 @@ def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNO
             data_health = {"status":data_label, "last_bar":last_bar.strftime("%d-%b-%Y %H:%M IST"),
                            "age_text":f"{int(age)} minutes old", "warnings":[], "rows":len(raw)}
         else:
+            market_is_open=open_fn(now_fn()) if open_fn else True
             data_health = health_provider(raw, interval)
         if data_health["status"].startswith("STALE"):
             return None, f"Stale market data: last candle {data_health['last_bar']} ({data_health['age_text']}). Stock skipped to avoid analysis on stale data."
@@ -398,7 +322,9 @@ def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNO
         prev_high = float(latest["High20Prev"])
         support = float(latest["Support20"]) if pd.notna(latest["Support20"]) else float(df["Low"].tail(20).min())
         resistance = float(latest["Resistance20"]) if pd.notna(latest["Resistance20"]) else prev_high
-        plan = levels(close, atr, support, mode)
+        overhead=[float(df.High.iloc[:-1].tail(n).max()) for n in (20,60,120) if len(df)>n and pd.notna(df.High.iloc[:-1].tail(n).max())]
+        nearest=min((v for v in overhead if v>close),default=None)
+        plan = levels(close, atr, support, mode,resistance=nearest)
         rr1 = plan.get("Risk Reward", 0.0)
 
         score_parts = {}
@@ -410,15 +336,24 @@ def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNO
         score_parts["Supertrend"] = (0.75 if latest["Supertrend_Dir"] == 1 else 0.0, 0.75)
         score_parts["ADX"] = (0.75 if latest["ADX"] >= 20 and latest["PlusDI"] > latest["MinusDI"] else 0.0, 0.75)
         score_parts["VWAP"] = (0.5 if close > latest["VWAP"] else 0.0, 0.5)
-        score_parts["Risk/reward"] = (1.5 if rr1 >= 2 else 0.0, 1.5)
+        advanced=enrich_technical({"Entry":plan.get("Entry"),"ATR":atr,"Stop Loss 2":plan.get("Stop Loss 2"),"Resistance":nearest if nearest is not None else resistance},
+            raw,daily_override if mode=="Intraday" else raw.loc[raw.index.date<pd.Timestamp(now_fn()).date()] if market_is_open else raw,
+            mode,now_fn(),not market_is_open,five_override)
+        actual_rvol=advanced.get("RVOL")
+        score_parts["Volume"]=(1.5 if actual_rvol is not None and actual_rvol>=1.4 else .75 if actual_rvol is not None and actual_rvol>=1.1 else 0,1.5)
+        if mode=="Swing":
+            score_parts.pop("VWAP",None)  # daily cumulative proxy is not session VWAP
         score = round(sum(v[0] for v in score_parts.values()), 1)
         max_score = sum(v[1] for v in score_parts.values())
         # Normalize to 10 points.
         score = round(score / max_score * 10, 1) if max_score else 0
         bullish_alignment = close > ema20 > ema50
-        volume_confirmed = vol_ratio >= 1.3
+        volume_confirmed = actual_rvol is not None and actual_rvol >= 1.3
         breakout = close > prev_high
-        if score >= 8 and bullish_alignment and volume_confirmed and breakout and market_filter == "BULLISH" and rr1 >= 2:
+        if advanced["Candle Finality"]=="FORMING":
+            previous=df.iloc[-2]
+            breakout=bool(previous["Close"]>previous["High20Prev"] and close>previous["High20Prev"] and (mode=="Swing" or df.index[-2].date()==df.index[-1].date()))
+        if score >= 8 and bullish_alignment and volume_confirmed and breakout and market_filter == "BULLISH" and bool(plan):
             signal = "BUY SETUP"
         elif score >= 5:
             signal = "WATCH"
@@ -441,16 +376,18 @@ def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNO
             if daily_confirmation != "BULLISH" and signal == "BUY SETUP":
                 signal = "WATCH"
 
+        if signal=="BUY SETUP" and (advanced["Timeframe Confirmation"]!="ALIGNED" or advanced["Level Status"]=="RESISTANCE BEFORE T1"):
+            signal="WATCH"
         reasons = {
             "Trend": f"{score_parts['Trend'][0]:g}/2; EMA20/50 trend check",
             "RSI": f"RSI {rsi:.1f}",
-            "Volume": f"{vol_ratio:.2f}x previous 20-candle average",
+            "Volume": f"{actual_rvol}x comparable completed candles",
             "Breakout": "Above prior 20-candle high" if breakout else "No confirmed breakout",
             "MACD": "Positive and strengthening" if score_parts["MACD"][0] else "Not bullish",
             "Supertrend": "Bullish" if latest["Supertrend_Dir"] == 1 else "Bearish/neutral",
             "ADX": f"ADX {latest['ADX']:.1f}; +DI {latest['PlusDI']:.1f}; -DI {latest['MinusDI']:.1f}",
             "VWAP": "Price above VWAP" if close > latest["VWAP"] else "Price at/below VWAP",
-            "Risk/reward": "Target 1 set at 1:2" if rr1 >= 2 else "Risk/reward calculation unavailable",
+            "Risk/reward": "Indicative levels only; not part of technical score",
         }
         return {
             "Symbol": symbol.upper(), "Ticker": ticker, "Price": round(close, 2),
@@ -461,7 +398,7 @@ def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNO
             "MACD": round(float(latest["MACD"]), 4), "ADX": round(float(latest["ADX"]), 2),
             "VWAP": round(float(latest["VWAP"]), 2) if pd.notna(latest["VWAP"]) else np.nan,
             "Supertrend": round(float(latest["Supertrend"]), 2) if pd.notna(latest["Supertrend"]) else np.nan,
-            "Score": score, "Signal": signal, "ATR": atr,
+            "Score": score, "Signal": signal, "ATR": atr, **advanced,
             **plan, "Support": round(support, 2),
             "Resistance": round(resistance, 2), "Risk Reward": round(rr1, 2),
             "Market Trend": market_filter, "Daily Confirmation": daily_confirmation,
@@ -484,16 +421,25 @@ def safe_number(value):
         return None
 
 def sector_assessment_for_stock(ticker: str, sector: str, exchange: str, *, history_provider):
-    index_ticker = "^NSEI" if exchange == "NSE" else "^BSESN"
+    index_ticker = "NIFTY 500" if exchange == "NSE" else "BSE 500"
     sector_key = str(sector or "").lower()
     sector_ticker = next((v for k, v in SECTOR_INDEX_MAP.items() if k in sector_key), None)
     stock = history_provider(ticker, "6mo", "1d")
     benchmark = history_provider(index_ticker, "6mo", "1d")
+    if benchmark is None or benchmark.empty:
+        index_ticker="^NSEI" if exchange=="NSE" else "^BSESN"
+        benchmark=history_provider(index_ticker,"6mo","1d")
     sector_hist = history_provider(sector_ticker, "6mo", "1d") if sector_ticker else pd.DataFrame()
+    if stock is None or benchmark is None or stock.empty or benchmark.empty:return {"Available":False,"Score":None,"Sector":sector,"Method":"Missing Zerodha stock or benchmark"}
+    aligned=stock.index.intersection(benchmark.index)
+    stock=stock.loc[aligned];benchmark=benchmark.loc[aligned]
+    if sector_hist is not None and not sector_hist.empty:sector_hist=sector_hist.loc[sector_hist.index.intersection(aligned)]
+
     def returns(frame):
         if frame is None or frame.empty or len(frame) < 22:
             return None, None
         c = frame["Close"].dropna()
+        if len(c)<22 or (c<=0).any():return None,None
         r1 = (float(c.iloc[-1]) / float(c.iloc[-22]) - 1) * 100
         r3 = (float(c.iloc[-1]) / float(c.iloc[-min(64, len(c))]) - 1) * 100 if len(c) >= 64 else None
         return r1, r3
@@ -503,11 +449,20 @@ def sector_assessment_for_stock(ticker: str, sector: str, exchange: str, *, hist
     rel1 = sr1 - br1
     rel3 = (sr3 - br3) if sr3 is not None and br3 is not None else None
     score = 5 + np.clip(rel1 * .35, -3, 3) + (np.clip(rel3 * .15, -1.5, 1.5) if rel3 is not None else 0)
-    method = "Stock relative strength vs broad index"
+    method = "Stock relative strength vs "+index_ticker
     if xr1 is not None:
         score = 5 + np.clip((xr1 - br1) * .35, -2.5, 2.5) + np.clip(rel1 * .2, -1.5, 1.5)
         method = f"{sector_ticker} sector-index proxy + stock relative strength"
-    return {"Available": True, "Score": round(float(np.clip(score, 0, 10)), 1), "Sector": sector,
+    m=momentum(stock,benchmark)
+    relative=[m.get("Relative Momentum 6M %"),m.get("Relative Momentum 12M %")]
+    norm=m.get("Risk Adjusted Momentum")
+    swing=score
+    if all(v is not None for v in relative) and norm is not None:
+        long_score=5+np.clip(np.mean(relative)*.08,-3,3)+np.clip(norm,-2,2)
+        swing=.5*score+.5*long_score
+        method+=" + 6/12m volatility-adjusted momentum"
+    return {"Available": True, "Score": round(float(np.clip(score, 0, 10)), 1),"Score Swing":round(float(np.clip(swing,0,10)),1),
+            "Sector": sector,**m,
             "Stock 1M %": round(sr1, 2), "Stock 3M %": round(sr3, 2) if sr3 is not None else None,
             "Index 1M %": round(br1, 2), "Relative 1M %": round(rel1, 2),
             "Sector index 1M %": round(xr1, 2) if xr1 is not None else None,
@@ -589,20 +544,16 @@ def master_recommendation(score, coverage, technical, fundamental, news, sector,
     return "AVOID"
 
 def master_score_v4(technical, fundamental, news, sector, holding=False):
-    # Weights: Technical 30, Fundamental 25, News 20, Sector 15, AI consistency/risk 10.
-    ai = master_ai_consistency(technical, fundamental, news, sector)
-    parts = [
-        ("Technical", safe_number(technical.get("Score")), 30, 100),
-        ("Fundamental", safe_number(fundamental.get("Score")), 25, safe_number(fundamental.get("Coverage")) or 0),
-        ("News", safe_number(news.get("Score")), 20, 100 if news.get("Available") else 0),
-        ("Sector", safe_number(sector.get("Score")), 15, 100 if sector.get("Available") else 0),
-        ("AI consistency", safe_number(ai.get("Score")), 10, 100),
-    ]
-    usable = [(n, v, w * float(np.clip(c or 0, 0, 100))/100, w, c) for n,v,w,c in parts if v is not None]
-    effective_weight = sum(x[2] for x in usable)
-    weighted_total = sum(float(np.clip(x[1], 0, 10))/10*x[2] for x in usable)
-    score = round(float(np.clip(weighted_total/effective_weight*100, 0, 100)), 1) if effective_weight > 0 else None
-    coverage = round(float(np.clip(effective_weight, 0, 100)), 1)
-    action = master_recommendation(score, coverage, technical, fundamental, news, sector, holding)
-    return {"Score":score, "Coverage":coverage, "Action":action, "AI":ai,
-            "Components": {n: round(v,1) for n,v,_,_,_ in usable}}
+    mode=technical.get("Mode","Swing")
+    weights=WEIGHTS.get(mode,WEIGHTS["Swing"])
+    ai=master_ai_consistency(technical,fundamental,news,sector)
+    parts=[("Technical",safe_number(technical.get("Score")),100),
+           ("Fundamental",safe_number(fundamental.get("Score")),safe_number(fundamental.get("Coverage")) or 0),
+           ("News",safe_number(news.get("Score")),100 if news.get("Available") else 0),
+           ("Sector",safe_number(sector.get("Score")),100 if sector.get("Available") else 0)]
+    used=[(n,v,weights[n]*float(np.clip(c,0,100))/100) for n,v,c in parts if v is not None]
+    effective=sum(w for _,_,w in used)
+    score=round(float(np.clip(sum(np.clip(v,0,10)/10*w for _,v,w in used)/effective*100,0,100)),1) if effective else None
+    coverage=round(effective,1)
+    action=master_recommendation(score,coverage,technical,fundamental,news,sector,holding)
+    return {"Score":score,"Coverage":coverage,"Action":action,"AI":ai,"Components":{n:round(v,1) for n,v,_ in used}}

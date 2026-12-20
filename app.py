@@ -125,6 +125,10 @@ def bse_input(upload,bse_url):
             return read_bse_csv(path.read_bytes()),f"Local BSE 500 snapshot ({filename})"
     raise SetupError("One-time setup: upload the actual BSE 500 CSV or configure BSE500_CSV_URL. Nifty 500 is not substituted.")
 
+# Optional public official data settings and a locally installed financial sentiment model.
+for setting in ("MP_FINANCIAL_FILINGS_CSV_URL","MP_CORPORATE_EVENTS_CSV_URL","MP_COMPANY_IDENTITY_CSV_URL","MP_FINBERT_ONNX_DIR","MP_AUTO_EXCHANGE","HF_HUB_OFFLINE","MP_CACHE_DIR"):
+    value=get_secret(setting)
+    if value:os.environ[setting]=value
 service=get_report_service()
 api_key=get_secret("KITE_API_KEY")
 api_secret=get_secret("KITE_API_SECRET")
@@ -176,7 +180,7 @@ with st.sidebar:
         st.query_params.clear()
         st.rerun()
     mode=st.radio("Report analysis mode",["Swing","Intraday"],horizontal=True,key="mp_oneclick_mode")
-    st.caption("Swing: 1-day candles · Intraday: 15-minute candles")
+    st.caption("Swing: daily + weekly · Intraday: 5m + 15m + hourly")
     with st.expander("BSE 500 constituent setup",expanded=not (bse_url or local_bse)):
         st.caption("One-time setup. Use the actual BSE 500 constituent CSV or configure BSE500_CSV_URL in Secrets. Snapshot date should be checked.")
         upload=st.file_uploader("BSE 500 CSV",type=["csv"],key="mp_oneclick_bse")
@@ -184,7 +188,7 @@ with st.sidebar:
         elif local_bse: st.caption("Saved BSE 500 constituent file available.")
     st.caption("NSE 500 + BSE 500 only. No order placement.")
 
-st.title("MarketPilot V4 · Live Master Report")
+st.title("MarketPilot V4.2 · Live Master Report")
 st.caption("NSE 500 + BSE 500 • one-click technical, fundamental, news, sector and consistency analysis")
 controls,stop_control=st.columns([3,1])
 can_generate=bool(api_key and api_secret and encrypted_ready and (request_token or access))

@@ -7,6 +7,8 @@ from mp_v4_auto_analysis import AutoAnalysisRun, clean_history, research_at, sco
 from mp_v4_session import session_for
 from mp_v4_market import resolve_instrument
 import mp_v4_analysis_core as core
+from mp_v41_research import TECH_FIELDS, momentum, liquidity
+from mp_v41_filings import adjusted_history
 
 def completed_bars(raw,session,interval):
     f=clean_history(raw)
@@ -14,26 +16,27 @@ def completed_bars(raw,session,interval):
     if interval=="day":
         return f.loc[f.index.date<=session.day]
     end=pd.Timestamp(session.end)
+    minutes=5 if interval=="5minute" else 15
     # All prior dates are already over. Today's bars must belong to the session
     # and close by the session end; a shortened final bar is not assumed complete.
     return f.loc[(f.index.date<session.day)|((f.index>=pd.Timestamp(session.start))&
-                 (f.index+pd.Timedelta(minutes=15)<=end))]
+                 (f.index+pd.Timedelta(minutes=minutes)<=end))]
 
 def complete_session(frame,session,interval):
     if len(frame)<60 or frame.index[-1].date()!=session.day: return False
     if interval=="day": return True
-    n=(session.end-session.start)//timedelta(minutes=15)
-    return n>0 and frame.index[-1]==pd.Timestamp(session.start+(n-1)*timedelta(minutes=15))
+    minutes=5 if interval=="5minute" else 15
+    n=(session.end-session.start)//timedelta(minutes=minutes)
+    return n>0 and frame.index[-1]==pd.Timestamp(session.start+(n-1)*timedelta(minutes=minutes))
 
 class PostMarketRun(AutoAnalysisRun):
     is_post=True
     def __init__(self,*args,cache=None,**kwargs):
-        super().__init__(*args,**kwargs)
-        self.cache=cache
+        super().__init__(*args,cache=cache,**kwargs)
         self.session=session_for(self.open,self.now())
         self.revision=0
     def start(self):
-        for name,fn in (("post-history",self._history_loop),("post-research-1",self._research_loop),("post-research-2",self._research_loop)):
+        for name,fn in (("post-history",self._history_loop),("post-research-1",self._research_loop),("post-research-2",self._research_loop),("sources",self._source_loop),("validation",self._validation_loop)):
             t=Thread(target=fn,name="MarketPilot-"+name,daemon=True);self.threads.append(t);t.start()
     def _active(self):
         now=self.now()
@@ -46,11 +49,11 @@ class PostMarketRun(AutoAnalysisRun):
             self.rows[token]=score_row(self.tech[token],self.research.get(token,{}),now)
             self.revision+=1
     def _completed(self,token,interval):
-        days=365 if interval=="day" else 14
+        days=420 if interval=="day" else 7 if interval=="5minute" else (90 if self.cache is not None else 14)
         ckey=None
         if self.cache:
             identity=[int(token),self.items.get(token,{}).get("Exchange","INDEX"),self.items.get(token,{}).get("Symbol","INDEX")]
-            ckey=self.cache.history_key(self.api_key,identity,interval,self.session)
+            ckey=self.cache.history_key(self.api_key,identity,"15minute-v42-90d" if interval=="15minute" else interval,self.session)
             raw=self.cache.read_history(ckey)
             if raw is not None:
                 f=completed_bars(raw,self.session,interval)
@@ -97,12 +100,23 @@ class PostMarketRun(AutoAnalysisRun):
         daily=self._completed(token,"day")
         raw=daily if self.mode=="Swing" else self._completed(token,"15minute")
         item=self.items[token]
+        five=pd.DataFrame()
+        if self.mode=="Intraday":
+            try:five=self._completed(token,"5minute")
+            except Exception:pass
+        daily,action=adjusted_history(daily,item,self.now(),self.exchange_sources)
+        raw=daily if self.mode=="Swing" else adjusted_history(raw,item,self.now(),self.exchange_sources)[0]
+        five,_=adjusted_history(five,item,self.now(),self.exchange_sources)
+        factors={**momentum(daily,self.benchmarks.get(item["Exchange"])),**liquidity({},daily,post=True),
+                 "Corporate Action Status":action,"Market Regime":self.regimes.get(item["Exchange"],"UNKNOWN")}
+        if self.signal_archive:self.signal_archive.evaluate(item["Exchange"]+":"+item["Symbol"],self.mode,raw,self.now(),action)
         tech,err=core.analyze_stock(item["Symbol"],item["Exchange"],"1y" if self.mode=="Swing" else "14d",
             "1d" if self.mode=="Swing" else "15m",self.mode,self.broad.get(item["Exchange"],"UNKNOWN"),
-            raw_override=raw,daily_override=daily,now_fn=self.now,open_fn=lambda now:False,include_chart=False)
+            raw_override=raw,daily_override=daily,now_fn=self.now,open_fn=lambda now:False,include_chart=False,five_override=five)
         if not tech: raise ValueError(err or "Technical indicators unavailable")
         if not self._active()[0]: return
         tech.pop("Chart",None)
+        tech.update(factors)
         tech.update({"Candle time":raw.index[-1],"Analyzed At IST":self.now().isoformat(timespec="seconds"),
                      "Session Close Price":float(daily.Close.iloc[-1])})
         with self.lock:
@@ -135,6 +149,7 @@ class PostMarketRun(AutoAnalysisRun):
                 row.update(score_row(tech,entry,now,item["Exchange"]+":"+item["Symbol"] in holdings))
                 for name in ("Price","Signal","RSI","ADX","EMA20","EMA50","Volume Ratio","ATR","Entry","Stop Loss","Stop Loss 1","Stop Loss 2","Target 1","Target 2","Risk Reward","Market Trend","Daily Confirmation"):
                     row[name]=tech.get(name)
+                row.update({k:tech.get(k) for k in TECH_FIELDS if k not in {"Event Risk","Event Evidence"}})
                 row["Analysis Status"]="COMPLETE" if row["_rankable"] else "TECHNICAL READY / RESEARCH PENDING"
             output.append(row)
         frame=pd.DataFrame(output)
@@ -145,4 +160,4 @@ class PostMarketRun(AutoAnalysisRun):
         frame.insert(0,"Rank",pd.Series(pd.NA,index=frame.index,dtype="Int64"))
         valid=frame["_rankable"].fillna(False)&frame["Common Score /100"].notna()
         frame.loc[valid,"Rank"]=range(1,int(valid.sum())+1)
-        return frame.drop(columns=["_rankable"])
+        return self.enrich_report(frame.drop(columns=["_rankable"]))

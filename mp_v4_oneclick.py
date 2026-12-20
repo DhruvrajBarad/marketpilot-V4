@@ -181,6 +181,7 @@ class OneClickReport:
         if frame.Rank.notna().any():
             self._save_snapshot(run,frame,build_shortlist(frame,run.mode,now,post=True),now)
     def _save_snapshot(self,run,frame,shortlist,now):
+        if getattr(run,"signal_archive",None):run.signal_archive.record(frame,now)
         if self.cache.save_report(run.api_key,run.mode,frame,shortlist):
             self.saved_at=now
             self.saved_revision=(id(run),getattr(run,"revision",None))
