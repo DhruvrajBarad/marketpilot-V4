@@ -143,7 +143,7 @@ class ExchangeSources:
             import requests
             for attempt in range(3):
                 if not official_url(url):raise ValueError("Redirect outside exchange refused")
-                with requests.get(url,params=params,headers={"User-Agent":"MarketPilot/4.2 personal research","Accept":"application/json, text/xml, text/csv, */*"},timeout=(5,12),allow_redirects=False,stream=True) as r:
+                with requests.get(url,params=params,headers={"User-Agent":"MarketPilot/4.4 personal research","Accept":"application/json, text/xml, text/csv, */*"},timeout=(5,12),allow_redirects=False,stream=True) as r:
                     if r.status_code in (301,302,303,307,308):
                         url=urljoin(url,r.headers.get("Location",""));params=None
                         continue

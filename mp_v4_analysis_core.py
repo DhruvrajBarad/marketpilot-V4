@@ -41,7 +41,7 @@ def get_fundamental_profile(ticker: str):
             "shortName", "sector", "industry", "marketCap", "trailingPE", "forwardPE",
             "priceToBook", "returnOnEquity", "profitMargins", "revenueGrowth",
             "earningsGrowth", "debtToEquity", "currentRatio", "dividendYield",
-            "freeCashflow", "totalRevenue", "totalDebt", "totalCash", "bookValue",
+            "heldPercentInstitutions", "freeCashflow", "totalRevenue", "totalDebt", "totalCash", "bookValue",
         ]
         return {**{k: info.get(k) for k in fields if info.get(k) is not None}, "Retrieved UTC": utc_now(), "mostRecentQuarter": info.get("mostRecentQuarter"), "lastFiscalYearEnd": info.get("lastFiscalYearEnd")}
     except Exception:
@@ -277,7 +277,7 @@ def add_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     df["Fib_618"] = swing_high - (swing_high - swing_low) * 0.618
     return df
 
-def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNOWN", raw_override=None, daily_override=None, *, history_provider=None, now_fn=_india_now, open_fn=None, health_provider=None, include_chart=True, five_override=None):
+def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNOWN", raw_override=None, daily_override=None, *, history_provider=None, now_fn=_india_now, open_fn=None, health_provider=None, include_chart=True, five_override=None, stable_research=False):
     ticker = symbol.strip().upper()
     if ticker.endswith(".NS") or ticker.endswith(".BO"):
         ticker = ticker.rsplit(".", 1)[0]
@@ -338,7 +338,7 @@ def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNO
         score_parts["VWAP"] = (0.5 if close > latest["VWAP"] else 0.0, 0.5)
         advanced=enrich_technical({"Entry":plan.get("Entry"),"ATR":atr,"Stop Loss 2":plan.get("Stop Loss 2"),"Resistance":nearest if nearest is not None else resistance},
             raw,daily_override if mode=="Intraday" else raw.loc[raw.index.date<pd.Timestamp(now_fn()).date()] if market_is_open else raw,
-            mode,now_fn(),not market_is_open,five_override)
+            mode,now_fn(),not market_is_open,five_override,stable_research=stable_research)
         actual_rvol=advanced.get("RVOL")
         score_parts["Volume"]=(1.5 if actual_rvol is not None and actual_rvol>=1.4 else .75 if actual_rvol is not None and actual_rvol>=1.1 else 0,1.5)
         if mode=="Swing":
@@ -527,7 +527,7 @@ def master_ai_consistency(technical, fundamental, news, sector):
         score -= .5; notes.append("News evidence unavailable")
     return {"Score": round(float(np.clip(score, 0, 10)), 1), "Notes": notes or ["No major cross-factor conflict detected"]}
 
-def master_recommendation(score, coverage, technical, fundamental, news, sector, holding=False):
+def master_recommendation(score, coverage, technical, fundamental, news, sector, holding=False, strong=80):
     score, coverage = safe_number(score), safe_number(coverage) or 0.0
     if score is None or coverage < 70:
         return "HOLD – DATA INCOMPLETE" if holding else "AVOID – DATA INCOMPLETE"
@@ -537,15 +537,15 @@ def master_recommendation(score, coverage, technical, fundamental, news, sector,
     ss = safe_number(sector.get("Score"))
     if holding and (score < 30 or ((ts if ts is not None else 10) < 3 and (fs if fs is not None else 10) < 4)):
         return "EXIT REVIEW"
-    if score >= 80 and technical.get("Signal") == "BUY SETUP" and (fs or 0) >= 6 and (safe_number(fundamental.get("Coverage")) or 0) >= 60 and ns_conf >= 45 and (ss or 0) >= 5:
+    if score >= strong and technical.get("Signal") == "BUY SETUP" and (fs or 0) >= 6 and (safe_number(fundamental.get("Coverage")) or 0) >= 60 and ns_conf >= 45 and (ss or 0) >= 5:
         return "STRONG BUY"
     if score >= 65: return "BUY WATCH"
     if score >= 45: return "HOLD"
     return "AVOID"
 
-def master_score_v4(technical, fundamental, news, sector, holding=False):
+def master_score_v4(technical, fundamental, news, sector, holding=False, policy=None):
     mode=technical.get("Mode","Swing")
-    weights=WEIGHTS.get(mode,WEIGHTS["Swing"])
+    weights=policy["weights"] if policy else WEIGHTS.get(mode,WEIGHTS["Swing"])
     ai=master_ai_consistency(technical,fundamental,news,sector)
     parts=[("Technical",safe_number(technical.get("Score")),100),
            ("Fundamental",safe_number(fundamental.get("Score")),safe_number(fundamental.get("Coverage")) or 0),
@@ -555,5 +555,5 @@ def master_score_v4(technical, fundamental, news, sector, holding=False):
     effective=sum(w for _,_,w in used)
     score=round(float(np.clip(sum(np.clip(v,0,10)/10*w for _,v,w in used)/effective*100,0,100)),1) if effective else None
     coverage=round(effective,1)
-    action=master_recommendation(score,coverage,technical,fundamental,news,sector,holding)
+    action=master_recommendation(score,coverage,technical,fundamental,news,sector,holding,strong=policy["strong"] if policy else 80)
     return {"Score":score,"Coverage":coverage,"Action":action,"AI":ai,"Components":{n:round(v,1) for n,v,_ in used}}

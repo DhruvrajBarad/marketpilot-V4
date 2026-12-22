@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      MP_CACHE_PERSISTENT: "1"
     ports:
       - "127.0.0.1:8501:8501"
     volumes:

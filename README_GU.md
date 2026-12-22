@@ -1,4 +1,10 @@
-# MarketPilot V4.2 — Automatic Exchange Research · Live + Post Market Master Report
+# MarketPilot V4.5 — Durable Research & Historical Calibration
+
+**નવી આવૃત્તિ માટે પ્રથમ [V45_STORAGE_CALIBRATION_GU.md](V45_STORAGE_CALIBRATION_GU.md) વાંચો.** V4.4 news setup માટે [V44_NEWS_CALIBRATION_GU.md](V44_NEWS_CALIBRATION_GU.md). નીચેની જૂની આવૃત્તિની setup સૂચનાઓ હજુ લાગુ પડે છે; V4.4માં news catch-up અને validationનાં ફેરફારોને પ્રાથમિકતા.
+
+# MarketPilot V4.3 — Completed-Candle Mode-wise Master Report
+
+**V4.3: પ્રથમ [V43_MODE_RESEARCH_GU.md](V43_MODE_RESEARCH_GU.md) વાંચો.** નીચેની જૂની V4.2 scoring/refresh/entry સૂચનાઓ કરતાં V4.3 દસ્તાવેજને પ્રાથમિકતા આપો.
 
 **V4.2:** [V42_AUTOMATIC_RESEARCH_GU.md](V42_AUTOMATIC_RESEARCH_GU.md) માં automatic NSE/BSE evidence, default FinBERT ONNX અને historical replay સમજાવ્યાં છે. જૂની V4.1 સૂચનાઓ કરતાં V4.2 માર્ગદર્શન પ્રાથમિક છે.
 
@@ -19,10 +25,10 @@
 - Market status automatic: configured exchange calendar CSV (local `data/exchange_calendar.csv` અથવા `EXCHANGE_CALENDAR_CSV_URL`) overrides, ત્યારબાદ NSE cash holiday list તથા XBOM exchange calendar. CSV columns: `date,status,open,close` (YYYY-MM-DD, OPEN/CLOSED, HH:MM, HH:MM). Special sessions માટે explicit official hours દાખલ કરો. Holiday API / library unavailable હોય ત્યારે weekday hours provisional છે, અને source reportમાં જણાવાય છે. Unknown special sessions ને regular live session તરીકે માનવામાં આવતાં નથી.
 - Market closed (including pre-open / weekend / holiday): latest completed session પસંદ થાય છે. Daily OHLC અથવા last completed 15-minute candle + daily confirmation પરથી new technical analysis અને V4 score. Post Market LTP = that session's Zerodha daily close; not a live trade or indicative next-session opening price. Intraday reference 15-minute close અલગ હોઈ શકે. Session date / end IST / candle timestamp / report time દર્શાવાય છે. Last date missing, last 15-minute candle missing અથવા research unavailable હોય તો no final rank. No Yahoo price fallback.
 - Session close પછી 2 minutes provider finalization માટે રાહ રાખવામાં આવે છે. Cacheમાં completed historical data only. Full universe initial download માટે Zerodha API calls (rate limited) અને external fundamentals/news માટે સમય જરૂરી છે. App ચાલુ રહે અને token valid હોય ત્યારે progress થાય છે.
-- Lightweight local session clock checks every 15 seconds: market close થતાં WebSocket બંધ, automatic post-market worker; next open live worker, strict 60-second validation. No API health background monitoring. UI refresh Live 5 s, Post Market 30 s loading, 120 s settled (necessary to detect later phase / updated report). Background external research requires server process awake.
+- Lightweight local session clock checks every 15 seconds: market close થતાં WebSocket બંધ, automatic post-market worker; next open live worker, strict 60-second validation. No API health background monitoring. UI refresh Live Swing 30 s, Intraday 5 s, Post Market 30 s loading, 120 s settled (necessary to detect later phase / updated report). Background external research requires server process awake.
 - SQLite cache: default `data/runtime_cache/marketpilot_v4.sqlite3`. Optional `MP_CACHE_DIR` in Secrets/.env for mounted durable disk. Per API-key hash / instrument / interval / completed session cache; latest valid daily history reused in live and post analysis. Cached history is revalidated against expected session. Latest completed-date cache replaces older records per instrument/interval. No token / API secret / portfolio holdings in report cache.
 - Snapshot stored at intervals while ranked report is displayed; Post Market worker also checkpoints changed ranked snapshots even if UI is closed while server stays awake. After restart and saved Zerodha authorisation, last saved mode-specific report available as SAVED SNAPSHOT, not live or new analysis. User presses Generate for fresh calculation (daily login required). Snapshots of partial progress may be saved if some stocks are ranked; unranked rows remain visible. Cache persistence across actual Streamlit Cloud instance replacement requires durable storage; local file survival cannot be guaranteed on ephemeral hosting. Docker setup already mounts /app/data; backup cache if required.
-- POST MARKET shortlist is marked LAST CLOSE / POST MARKET WATCHLIST, not confirmed live trade. The next session refresh replaces historical candidates with fresh-only LIVE ranks. Existing ATR calculations, two stops and targets remain unchanged. Research uses latest available data, not a point-in-time backtest or prediction.
+- POST MARKET shortlist is marked LAST CLOSE / POST MARKET WATCHLIST, not confirmed live trade. The next session rebuilds mode-specific completed research; LIVE entry requires fresh ticks. Existing ATR calculations, two stops and targets remain unchanged. Research uses latest available data, not a point-in-time backtest or prediction.
 
 ## દરરોજ ઉપયોગ
 

@@ -9,7 +9,7 @@ from mp_v4_trade_report import levels
 from mp_v4_disk_cache import scope
 from mp_v4_freshness import IST
 
-VERSION="v42-replay-1"
+VERSION="v43-replay-2"
 def wilson(hits,n):
     if not n:return None,None
     p=hits/n;z=1.96;d=1+z*z/n
@@ -54,7 +54,7 @@ def outcome(f,v,target,stop):
         if h>=target:return "TARGET"
     return "TIME"
 
-def replay(frame,mode,now,action_dates=()):
+def replay(frame,mode,now,action_dates=(),holding_days=10):
     f=completed(frame,mode,now)
     if len(f)<65:return replay_metrics([],reason="INSUFFICIENT COMPLETED HISTORY")
     start=f.index[0].date().isoformat();end=f.index[-1].date().isoformat()
@@ -89,9 +89,9 @@ def replay(frame,mode,now,action_dates=()):
             expected=pd.date_range(f.index[i]+pd.Timedelta(minutes=15),f.index[i].normalize()+pd.Timedelta(hours=15,minutes=15),freq="15min")
             if not future.index.equals(expected):excluded+=1;continue
         else:
-            future=f.iloc[i+1:i+11]
-            if len(future)<10:excluded+=1;continue
-            if max((b-a).days for a,b in zip(f.index[i:i+10],f.index[i+1:i+11]))>7:excluded+=1;continue
+            future=f.iloc[i+1:i+1+holding_days]
+            if len(future)<holding_days:excluded+=1;continue
+            if max((b-a).days for a,b in zip(f.index[i:i+holding_days],f.index[i+1:i+holding_days+1]))>7:excluded+=1;continue
         # Known corporate actions and large discontinuities make price replay unreliable.
         if any(f.index[max(0,i-50)].date()<=d<=future.index[-1].date() for d in actions):excluded+=1;continue
         segment=f.iloc[max(0,i-50):i+len(future)+1]
@@ -123,5 +123,10 @@ def load_or_replay(cache,key,item,mode,frame,now,auto=None):
             if old.get("key")==[VERSION,digest]:return old["result"]
         except (ValueError,KeyError,TypeError):pass
     result=replay(f,mode,now,actions)
+    if mode=="Swing":
+        for days in (5,10,20):
+            r=result.copy() if days==10 else replay(f,mode,now,actions,holding_days=days)
+            for metric in ("Sample Size","T1 Hit %","T2 Hit %","SL1 Hit %","SL2 Hit %","Status"):
+                result[f"Swing {days}D {metric}"]=None if "Hit %" in metric and r.get("Replay Sample Size",0)<20 else r.get("Replay "+metric)
     cache.put("replay_v42",identity,json.dumps({"key":[VERSION,digest],"result":result}))
     return result

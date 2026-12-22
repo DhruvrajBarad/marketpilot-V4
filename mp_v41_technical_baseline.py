@@ -52,7 +52,7 @@ def cached_baseline(cache,key,mode):
     interval="15minute" if mode=="Intraday" else "day"
     records=[];series=0
     try:
-        db=cache._db()
+        db=cache.history_db()
         with db:rows=db.execute("SELECT key,payload FROM objects WHERE kind='history'").fetchall()
         db.close()
     except (OSError,sqlite3.Error):rows=[]

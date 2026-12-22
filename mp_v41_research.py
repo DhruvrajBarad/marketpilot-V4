@@ -97,7 +97,7 @@ def liquidity(tick,daily,post=False,traded_value=None):
             out["Liquidity Status"]="WIDE SPREAD" if spread>50 else "OK" if traded is not None else "TURNOVER UNAVAILABLE"
     except (IndexError,KeyError,TypeError):pass
     return out
-def enrich_technical(tech,raw,daily,mode,now,post,five=None):
+def enrich_technical(tech,raw,daily,mode,now,post,five=None,stable_research=False):
     rv,basis=rvol(raw,mode,now,post)
     latest=raw.index[-1]
     forming=not post and (mode=="Swing" or latest+pd.Timedelta(minutes=15)>pd.Timestamp(now))
@@ -109,13 +109,13 @@ def enrich_technical(tech,raw,daily,mode,now,post,five=None):
         counts=completed.Close.resample("1h",label="left",closed="left",offset="15min").count()
         hourly=hourly.loc[counts.reindex(hourly.index).eq(4)]
     week=daily.resample("W-FRI").agg({"Open":"first","High":"max","Low":"min","Close":"last","Volume":"sum"}).dropna() if daily is not None and not daily.empty else pd.DataFrame()
-    if not week.empty and week.index[-1].date()>=now.date():week=week.iloc[:-1]
+    if not week.empty and (week.index[-1].date()>daily.index[-1].date() if stable_research else week.index[-1].date()>=now.date()):week=week.iloc[:-1]
     five_done=five.loc[five.index+pd.Timedelta(minutes=5)<=pd.Timestamp(now)] if five is not None and not five.empty else pd.DataFrame()
     stats={"RVOL":rv,"RVOL Basis":basis,"Candle Finality":"FORMING" if forming else "COMPLETED",
            "5m Trend":trend(five_done),"15m Trend":trend(completed) if mode=="Intraday" else "N/A",
            "Hourly Trend":trend(hourly,5,10),"Daily Trend":trend(daily,20,50),"Weekly Trend":trend(week,5,10)}
     required=["15m Trend","Hourly Trend","Daily Trend"] if mode=="Intraday" else ["Daily Trend","Weekly Trend"]
-    if mode=="Intraday":required.insert(0,"5m Trend")
+    if mode=="Intraday" and not stable_research:required.insert(0,"5m Trend")
     vals=[stats[x] for x in required]
     stats["Timeframe Confirmation"]="ALIGNED" if all(v=="BULLISH" for v in vals) else "UNAVAILABLE" if "UNAVAILABLE" in vals else "NOT ALIGNED"
     entry=number(tech.get("Entry"));atr=number(tech.get("ATR"));sl=number(tech.get("Stop Loss 2"))
@@ -136,9 +136,9 @@ def _finbert():
     from mp_v42_finbert import load_finbert
     return load_finbert()
 
-def news_assessment(items,now,company="",symbol="",events=()):
+def news_assessment(items,now,company="",symbol="",events=(),mode="Swing"):
     """Company relevance, time decay, event phrasing and deduplication. RSS is not fact verification."""
-    seen=set();records=[];model=None;attempted=False;scores=[];weights=[];inferred=0;eligible=0
+    seen=set();records=[];impact=[];relevant=[];model=None;attempted=False;scores=[];weights=[];inferred=0;eligible=0
     names=[x.lower() for x in re.findall(r"[A-Za-z0-9&]+",company) if len(x)>3 and x.lower() not in {"limited","india","company","industries","ltd"}]
     for item in items or []:
         title=str(item.get("title","")).strip();snippet=str(item.get("snippet",""))
@@ -156,7 +156,13 @@ def news_assessment(items,now,company="",symbol="",events=()):
             if not 0<=age<=24*14:continue
         except (ValueError,TypeError,OverflowError):continue
         seen.add(key)
+        from mp_v44_events import is_impact
+        candidate={"subject":title,"published_at":stamp.isoformat(),"category":"HEADLINE IMPACT REVIEW","source_url":str(item.get("link") or item.get("source") or "")}
+        relevant.append({"title":title,"published_at":stamp.isoformat(),"source":str(item.get("source") or ""),"link":str(item.get("link") or "")})
+        if age>24*(3 if mode=="Intraday" else 14):continue
         eligible+=1
+        flagged=age<=24 and is_impact(candidate)
+        if flagged:impact.append(candidate)
         if not attempted:
             model=_finbert();attempted=True
         if model is None:continue
@@ -167,9 +173,10 @@ def news_assessment(items,now,company="",symbol="",events=()):
             if label not in {"positive","negative","neutral"} or confidence is None or not 0<=confidence<=1:continue
             sentiment=(1 if label=="positive" else -1 if label=="negative" else 0)*confidence
             inferred+=1
+            if not flagged and age<=24 and label in {"positive","negative"} and confidence>=.9:impact.append(candidate)
         except Exception:continue
         # Unverified headlines are deliberately capped; source count is not truth.
-        weight=2**(-age/48)
+        weight=2**(-age/(12 if mode=="Intraday" else 48))
         records.append((title,stamp.isoformat(),sentiment))
         scores.append(sentiment*weight);weights.append(weight)
     official=[e for e in events if e.get("category","").upper() in {"FRAUD","DEFAULT","REGULATORY","AUDITOR RESIGNATION","ORDER WIN","RESULTS","GUIDANCE"}]
@@ -180,11 +187,11 @@ def news_assessment(items,now,company="",symbol="",events=()):
     if not weights:
         return {"Available":False,"Score":None,"Confidence":0,"Label":"UNAVAILABLE",
                 "Method":"FinBERT unavailable / inference failed" if eligible else "No relevant timestamped evidence",
-                "FinBERT Headlines":inferred,"Eligible News Headlines":eligible}
+                "FinBERT Headlines":inferred,"Eligible News Headlines":eligible,"Impact Headlines":impact,"Relevant Headlines":relevant}
     score=round(float(np.clip(5+4*sum(scores)/sum(weights),0,10)),1)
     confidence=min(75 if official else 55,25+min(20,len(records)*4)+(30 if official else 0))
     return {"Available":True,"Score":score,"Label":"POSITIVE" if score>=6.2 else "NEGATIVE" if score<=3.8 else "MIXED / NEUTRAL",
             "Confidence":confidence,"Method":"FinBERT ONNX INT8 + event evidence" if inferred else "Official event evidence only / FinBERT not used",
             "FinBERT Headlines":inferred,"Eligible News Headlines":eligible,
-            "Unique Relevant News":len(records),"Official Event Count":len(official),
+            "Impact Headlines":impact,"Relevant Headlines":relevant,"Unique Relevant News":len(records),"Official Event Count":len(official),
             "Latest Publication":max((x[1] for x in records),default=None)}

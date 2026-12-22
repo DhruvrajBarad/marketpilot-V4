@@ -78,7 +78,7 @@ def score_row(tech,research,now,holding=False):
     if technical_mode:=tech.get("Mode"):
         if technical_mode=="Swing" and s.get("Score Swing") is not None:s={**s,"Score":s["Score Swing"]}
     v3=core.integrated_score_v3(tech,f,n,s)
-    v4=core.master_score_v4(tech,f,n,s,holding)
+    v4=core.master_score_v4(tech,f,n,s,holding,policy=tech.get("_calibration_profile"))
     full=all(states[p]=="READY" for p in PARTS) and v4["Coverage"]>=70 and v3["Coverage"]>=80
     action=v4["Action"]
     liquid=tech.get("Liquidity Status","UNAVAILABLE")
@@ -92,7 +92,7 @@ def score_row(tech,research,now,holding=False):
     confirmation="REVIEW"
     if not full:confirmation="DATA INCOMPLETE"
     elif hard_risk:confirmation="RISK FILTER"
-    elif action in {"STRONG BUY","BUY WATCH"} and tech.get("Timeframe Confirmation")=="ALIGNED" and tech.get("Signal")=="BUY SETUP" and liquid=="OK" and event!="UNAVAILABLE" and "UPCOMING" not in event and confidence>=70 and f.get("Filing Published") and (f.get("Filing Facts Count") or 0)>=3 and tech.get("Market Regime") not in {"BEARISH","HIGH VOLATILITY"} and tech.get("Level Status")!="RESISTANCE BEFORE T1":
+    elif action in {"STRONG BUY","BUY WATCH"} and tech.get("Timeframe Confirmation")=="ALIGNED" and tech.get("Signal")=="BUY SETUP" and (liquid=="OK" or tech.get("_stable_research") and liquid=="HISTORICAL TURNOVER OK / DEPTH NOT LIVE") and event!="UNAVAILABLE" and "UPCOMING" not in event and confidence>=70 and f.get("Filing Published") and (f.get("Filing Facts Count") or 0)>=3 and tech.get("Market Regime") not in {"BEARISH","HIGH VOLATILITY"} and tech.get("Level Status")!="RESISTANCE BEFORE T1":
         confirmation="CONFIRMED"
     if action=="STRONG BUY" and confirmation!="CONFIRMED":action="BUY WATCH"
     # Post-market recommendations are always research/watchlists, not live confirmations.
@@ -113,12 +113,12 @@ def score_row(tech,research,now,holding=False):
             "Event Risk":event,"Event Evidence":n.get("Event Evidence"),"Filing Published":f.get("Filing Published"),"Filing URL":f.get("Filing URL"),
             "Filing Evidence":f.get("Filing Evidence"),"Filing Facts Count":f.get("Filing Facts Count"),"Financial Model":f.get("Financial Model"),
             "Piotroski F-Score":fm.get("Piotroski F-Score"),"EPS TTM":fm.get("EPS TTM"),"Book Value Per Share":fm.get("Book Value Per Share"),
-            "Promoter Holding %":fm.get("Promoter Holding %"),"Pledged %":fm.get("Pledged %"),
+            "Institutional Holding %":fm.get("Institutional Holding %"),"Promoter Holding %":fm.get("Promoter Holding %"),"Pledged %":fm.get("Pledged %"),
             "ROE":fm.get("ROE"),"ROCE":fm.get("ROCE"),"Revenue YoY":fm.get("Revenue YoY"),"Profit YoY":fm.get("Profit YoY"),
             "Revenue QoQ":fm.get("Revenue QoQ"),"Profit QoQ":fm.get("Profit QoQ"),
             "GNPA %":fm.get("GNPA %"),"NNPA %":fm.get("NNPA %"),"NIM %":fm.get("NIM %"),"Capital Adequacy %":fm.get("Capital Adequacy %"),
             "AI notes":"; ".join(v4["AI"]["Notes"]),
-            "Research scored at":now.isoformat(timespec="seconds"),"_rankable":full}
+            "Calibration Profile":(tech.get("_calibration_profile") or {}).get("id","BASELINE"),"Research scored at":now.isoformat(timespec="seconds"),"_rankable":full}
 
 class AutoAnalysisRun:
     """History warm-up, technical scoring, and bounded external research have separate workers."""
@@ -155,6 +155,10 @@ class AutoAnalysisRun:
         while not self.stop_event.is_set():
             active,now,_=self._active()
             if active and self.exchange_sources.refresh(now):
+                if hasattr(self,"urgent_alerts"):
+                    # Regular filings/news still refresh on normal per-symbol TTL.
+                    # Do not expire an entire universe after any successful bulk request.
+                    self.stop_event.wait(300);continue
                 with self.lock:
                     # Invalidate earlier fundamental and news research when new official evidence arrives.
                     for token,parts in self.research.items():
@@ -170,6 +174,13 @@ class AutoAnalysisRun:
             active,now,_=self._active()
             if not active:
                 self.stop_event.wait(2);continue
+            if getattr(self,"calibration",None) and (self.calibration.last_capture is None or (now-self.calibration.last_capture).total_seconds()>=60):
+                self.calibration.last_capture=now
+                try:
+                    from mp_v44_calibration import capture_run
+                    capture_run(self,now)
+                    self.calibration_state=self.calibration.update(self.mode,now)
+                except Exception:pass
             with self.lock:
                 candidate=next((t for t in self.history if t not in self.replay_claimed),None)
                 if candidate is not None:
@@ -244,7 +255,7 @@ class AutoAnalysisRun:
             active,now,ticks=self._active()
             if not active:
                 self.stop_event.wait(1); continue
-            if not any(evaluate_tick(ticks.get(t),now)["trade_fresh"] for t in self.tokens):
+            if not getattr(self,"stable_research",False) and not any(evaluate_tick(ticks.get(t),now)["trade_fresh"] for t in self.tokens):
                 self.stop_event.wait(1); continue
             self._broad_for_day(now)
             found=False
@@ -266,11 +277,11 @@ class AutoAnalysisRun:
                     if self.mode=="Intraday":
                         requested_at=self.now()
                         intraday=self._fetch(token,90 if self.cache is not None else 14,"15minute")
-                        intraday=intraday.loc[intraday.index+pd.Timedelta(minutes=15)<=pd.Timestamp(requested_at)]
+                        intraday=intraday.loc[intraday.index+pd.Timedelta(minutes=15)<=pd.Timestamp(requested_at)-pd.Timedelta(seconds=60 if getattr(self,"stable_research",False) else 0)]
                         if len(intraday)<60: raise ValueError("Intraday warm-up requires 60 completed candles")
                         try:
                             five=self._fetch(token,7,"5minute")
-                            five=five.loc[five.index+pd.Timedelta(minutes=5)<=pd.Timestamp(requested_at)]
+                            five=five.loc[five.index+pd.Timedelta(minutes=5)<=pd.Timestamp(requested_at)-pd.Timedelta(seconds=60 if getattr(self,"stable_research",False) else 0)]
                         except Exception:five=pd.DataFrame()
                     item=self.items[token]
                     if old and old["day"]==now.date() and old.get("factors"):
@@ -282,6 +293,9 @@ class AutoAnalysisRun:
                     factors={**momentum(daily,self.benchmarks.get(item["Exchange"])),
                              **liquidity({},daily,post=True),"Corporate Action Status":action}
                     if self.signal_archive:self.signal_archive.evaluate(item["Exchange"]+":"+item["Symbol"],self.mode,daily if self.mode=="Swing" else intraday,now,action)
+                    if getattr(self,"calibration",None):
+                        try:self.calibration.resolve(self.mode,item["Exchange"]+":"+item["Symbol"],daily if self.mode=="Swing" else intraday,now,self.open,action)
+                        except Exception:pass
                     if self.stop_event.is_set(): return
                     with self.lock:
                         self.history[token]={"day":now.date(),"daily":daily,"intraday":intraday,"five":five,"factors":factors}
@@ -291,7 +305,9 @@ class AutoAnalysisRun:
                         self.history_errors[token]=f"{type(exc).__name__}: {exc}"[:150]
                         self.history_retry[token]=self.now()+timedelta(seconds=RETRY)
                 break
-            if not found: self.stop_event.wait(2)
+            if not found:
+                repaired=getattr(self,"stable_research",False) and self.mode=="Intraday" and self._catch_up(now)
+                self.stop_event.wait(.1 if repaired else 2)
     def _publish(self,token,now):
         tech=self.tech.get(token)
         if tech and tech.get("Score") is not None:
@@ -315,6 +331,9 @@ class AutoAnalysisRun:
                 try: self._technical_one(token)
                 except Exception as exc:
                     with self.lock: self.tech_errors[token]=f"{type(exc).__name__}: {exc}"[:150]
+            if getattr(self,"stable_research",False) and self.mode=="Intraday":
+                try:self._refresh_sectors(self.now())
+                except Exception:pass
             self.stop_event.wait(1)
     def _technical_one(self,token):
         now=self.now()
@@ -391,6 +410,11 @@ class AutoAnalysisRun:
     def _select_research(self,now,ticks):
         with self.lock:
             candidates=[]
+            # Price-sensitive news has priority over all routine refresh.
+            for token,event in getattr(self,"urgent_alerts",{}).items():
+                identity=(company_id(self.items[token]),"news")
+                if event.get("pending") and now<pd.Timestamp(event["until"]) and token not in self.research_claimed and identity not in self.company_claimed:
+                    self.research_claimed.add(token);self.company_claimed.add(identity);return token,"news"
             for position,token in enumerate(self.tokens):
                 if token in self.research_claimed: continue
                 part=self._due_part(token,now)
@@ -426,6 +450,7 @@ class AutoAnalysisRun:
             if chosen is None:
                 self.stop_event.wait(2); continue
             token,part=chosen
+            with self.lock:claimed_id=getattr(self,"urgent_alerts",{}).get(token,{}).get("id")
             item=self.items[token]; symbol=item["Symbol"]; exchange=item["Exchange"]
             ticker=symbol+(".NS" if exchange=="NSE" else ".BO")
             try:
@@ -437,13 +462,14 @@ class AutoAnalysisRun:
                         f=self.research.get(token,{}).get("fundamental",{}).get("value",{})
                     company=(f.get("Profile") or {}).get("shortName") or item["Name"] or symbol
                     headlines=core.fetch_comprehensive_news(symbol,company,limit=24,query_limit=2)
+                    with self.lock:headlines=list(getattr(self,"bulk_headlines",{}).get(token,[]))+headlines
                     if self.exchange_sources:
                         action_rows=self.exchange_sources.bse_actions(item,now)
                         if action_rows and token not in self.replay_action_seen:
                             with self.lock:
                                 self.replay_action_seen.add(token);self.replay_claimed.discard(token)
                     event,events=event_assessment(item,now,self.exchange_sources)
-                    value=news_assessment(headlines,now,company,symbol,events)
+                    value=news_assessment(headlines,now,company,symbol,events,mode=self.mode)
                     value.update(event)
                     value["Sources"]="; ".join(sorted({str(x.get("source","")) for x in headlines if x.get("source")}))
                     value["Headlines"]=headlines
@@ -466,10 +492,13 @@ class AutoAnalysisRun:
                 self.research_claimed.discard(token)
                 self.company_claimed.discard((company_id(item),part))
                 if self.stop_event.is_set(): return
-                saved={"value":value,"expires":done+timedelta(seconds=(RETRY if part=="fundamental" and self.exchange_sources and not value.get("Filing Published") else TTL[part]) if available else RETRY),"retrieved":done}
+                saved={"value":value,"expires":done+timedelta(seconds=(RETRY if part=="fundamental" and self.exchange_sources and not value.get("Filing Published") else getattr(self,"news_ttl",TTL[part]) if part=="news" else TTL[part]) if available else RETRY),"retrieved":done}
                 self.research.setdefault(token,{})[part]=saved
                 if part!="sector":self.company_cache[(company_id(item),part)]=saved
                 self._publish(token,done)
+            if part=="news" and hasattr(self,"_urgent_news_done"):
+                try:self._urgent_news_done(token,claimed_id,done,value)
+                except Exception:pass
     def score_archive(self):
         """Latest previously valid Swing scores, explicitly for historical use only."""
         with self.lock:
@@ -601,17 +630,19 @@ class AutoAnalysisController:
             old=self.run
             if old: old.stop()
             if post:
-                from mp_v4_postmarket import PostMarketRun
-                new=PostMarketRun(manager,key,access,subscribed,master,mode,calendar,aliases,now_fn=now_fn,cache=cache)
+                from mp_v43_stable import StablePostRun
+                new=StablePostRun(manager,key,access,subscribed,master,mode,calendar,aliases,now_fn=now_fn,cache=cache)
             else:
-                new=AutoAnalysisRun(manager,key,access,subscribed,master,mode,calendar,aliases,now_fn=now_fn,cache=cache)
+                from mp_v43_stable import SwingResearchRun, IntradayResearchRun
+                cls=SwingResearchRun if mode=="Swing" else IntradayResearchRun
+                new=cls(manager,key,access,subscribed,master,mode,calendar,aliases,now_fn=now_fn,cache=cache)
             # Research is mode-independent; preserve valid caches on Swing/Intraday switches
             # only for the same authenticated session and subscribed tokens.
             if old and old.access==access and old.api_key==key:
                 with old.lock:
                     if type(new)==type(old) and not post:
                         new.history={t:h for t,h in old.history.items() if t in new.items}
-                    new.research={t:{p:e for p,e in v.items() if p!="sector" or type(new)==type(old) and not post}
+                    new.research={t:{p:e for p,e in v.items() if p=="fundamental" or p=="news" and new.mode==old.mode or p=="sector" and type(new)==type(old) and new.mode==old.mode and not post}
                                   for t,v in old.research.items() if t in new.items and old.items.get(t)==new.items.get(t)}
                     new.archive={t:dict(v) for t,v in old.archive.items() if t in new.items}
             self.run=new

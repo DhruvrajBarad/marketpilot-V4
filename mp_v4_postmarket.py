@@ -48,6 +48,11 @@ class PostMarketRun(AutoAnalysisRun):
         if token in self.tech:
             self.rows[token]=score_row(self.tech[token],self.research.get(token,{}),now)
             self.revision+=1
+    def _session_complete(self,f,interval):
+        if not complete_session(f,self.session,interval):return False
+        if not getattr(self,"stable_research",False) or interval=="day":return True
+        step=5 if interval=="5minute" else 15
+        return pd.date_range(self.session.start,self.session.end-timedelta(minutes=step),freq=f"{step}min").isin(f.index).all()
     def _completed(self,token,interval):
         days=420 if interval=="day" else 7 if interval=="5minute" else (90 if self.cache is not None else 14)
         ckey=None
@@ -57,9 +62,9 @@ class PostMarketRun(AutoAnalysisRun):
             raw=self.cache.read_history(ckey)
             if raw is not None:
                 f=completed_bars(raw,self.session,interval)
-                if complete_session(f,self.session,interval): return f
+                if self._session_complete(f,interval): return f
         f=completed_bars(self._fetch(token,days,interval),self.session,interval)
-        if not complete_session(f,self.session,interval):
+        if not self._session_complete(f,interval):
             raise ValueError(f"{interval}: latest completed session candle unavailable ({self.session.day})")
         if ckey and self.now()>=self.session.end+timedelta(minutes=2): self.cache.save_history(ckey,f)
         return f
@@ -110,13 +115,20 @@ class PostMarketRun(AutoAnalysisRun):
         factors={**momentum(daily,self.benchmarks.get(item["Exchange"])),**liquidity({},daily,post=True),
                  "Corporate Action Status":action,"Market Regime":self.regimes.get(item["Exchange"],"UNKNOWN")}
         if self.signal_archive:self.signal_archive.evaluate(item["Exchange"]+":"+item["Symbol"],self.mode,raw,self.now(),action)
+        if getattr(self,"calibration",None):
+            try:self.calibration.resolve(self.mode,item["Exchange"]+":"+item["Symbol"],raw,self.now(),self.open,action)
+            except Exception:pass
         tech,err=core.analyze_stock(item["Symbol"],item["Exchange"],"1y" if self.mode=="Swing" else "14d",
             "1d" if self.mode=="Swing" else "15m",self.mode,self.broad.get(item["Exchange"],"UNKNOWN"),
-            raw_override=raw,daily_override=daily,now_fn=self.now,open_fn=lambda now:False,include_chart=False,five_override=five)
+            raw_override=raw,daily_override=daily,now_fn=self.now,open_fn=lambda now:False,include_chart=False,five_override=five,stable_research=getattr(self,"stable_research",False))
         if not tech: raise ValueError(err or "Technical indicators unavailable")
         if not self._active()[0]: return
         tech.pop("Chart",None)
         tech.update(factors)
+        if getattr(self,"stable_research",False):
+            from mp_v43_stable import long_factors
+            tech.update(long_factors(daily,tech.get("ATR")))
+            if self.mode=="Intraday":tech.pop("Trailing Reference",None)
         tech.update({"Candle time":raw.index[-1],"Analyzed At IST":self.now().isoformat(timespec="seconds"),
                      "Session Close Price":float(daily.Close.iloc[-1])})
         with self.lock:

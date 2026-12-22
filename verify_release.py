@@ -16,7 +16,7 @@ if failures:
     print("Missing or mixed release files:", ", ".join(failures))
     sys.exit(1)
 print("Release:", manifest["release"], "— source checksums match.")
-missing = [m for m in ("pandas","numpy","streamlit","kiteconnect","requests","yfinance","openpyxl","cryptography","dotenv","exchange_calendars","onnxruntime","tokenizers","huggingface_hub") if importlib.util.find_spec(m) is None]
+missing = [m for m in ("pandas","numpy","streamlit","kiteconnect","requests","yfinance","openpyxl","cryptography","dotenv","exchange_calendars","onnxruntime","tokenizers","huggingface_hub","psycopg","psycopg_pool") if importlib.util.find_spec(m) is None]
 if missing:
     print("Runtime dependencies not installed:", ", ".join(missing))
     print("Install requirements.txt before running Streamlit.")
@@ -41,4 +41,10 @@ from mp_v41_technical_baseline import technical_records, cached_baseline
 from mp_v42_exchange import ExchangeSources
 from mp_v42_finbert import load_finbert
 from mp_v42_replay import replay
+from mp_v43_stable import SwingResearchRun, IntradayResearchRun, StablePostRun, finalized_bars
+from mp_v44_calibration import Calibration, evaluate
+from mp_v44_news_journal import NewsJournal, parse_rss
+from mp_v44_events import EventMixin
+from mp_v45_storage import Backend,merge_backup,export_backup
+from mp_v45_historical import observations,start_job
 print("Helper imports: OK")

@@ -131,6 +131,13 @@ class LiveTickerManager:
                     with self._lock:
                         if ws not in self._tickers:
                             return
+                    # Reconnect invalidates local sampled candle continuity.
+                    with self._lock:
+                        for token in subscribed:
+                            self._ticks.pop(token,None)
+                            self._candles.pop(token,None)
+                            self._current_candles.pop(token,None)
+                            self._last_cumulative_volume.pop(token,None)
                     ws.subscribe(subscribed)
                     ws.set_mode(ws.MODE_FULL, subscribed)
                     with self._lock:

@@ -64,16 +64,14 @@ def simulate(signal,bars,asof):
 class SignalArchive:
     def __init__(self,cache,key):
         self.cache=cache; self.scope=scope(key)
-    def _db(self):
-        db=self.cache._db()
-        db.execute("CREATE TABLE IF NOT EXISTS v41_signals (scope TEXT, identity TEXT, mode TEXT, day TEXT, phase TEXT, observed TEXT, payload TEXT, result TEXT, PRIMARY KEY(scope,identity,mode,day,phase))")
-        return db
+    def _db(self):return self.cache._db()
     def record(self,frame,now):
         if frame is None or frame.empty:return
         rows=[]
         for row in frame.to_dict("records"):
             if row.get("Recommendation") not in {"STRONG BUY","BUY WATCH"} or pd.isna(row.get("Rank")):continue
             if row.get("Feed Status") not in {"LIVE","HISTORICAL"}:continue
+            if row.get("Research Engine") in {"V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH"} and row.get("Feed Status")=="LIVE" and row.get("Entry Status")!="LIVE ENTRY CONFIRMED":continue
             if row.get("Trade Confirmation") not in {"CONFIRMED","REVIEW"}:continue
             values={k:number(row.get(field)) for k,field in (("entry","Entry"),("t1","Target 1"),("t2","Target 2"),("s1","Stop Loss 1"),("s2","Stop Loss 2"),("atr","ATR"))}
             if any(v is None for v in values.values()) or not 0<values["s2"]<values["s1"]<values["entry"]<values["t1"]<values["t2"]:continue
@@ -87,7 +85,7 @@ class SignalArchive:
         if not rows:return
         try:
             db=self._db()
-            with db:db.executemany("INSERT OR IGNORE INTO v41_signals VALUES(?,?,?,?,?,?,?,?)",rows)
+            with db:db.executemany("INSERT INTO v41_signals VALUES(?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING",rows)
             db.close()
         except (sqlite3.Error,OSError):pass
     def evaluate(self,identity,mode,bars,now,corporate_action_status=""):

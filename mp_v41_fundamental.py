@@ -122,6 +122,7 @@ def assess(info,stmt,official=None):
        "EPS TTM":choose(official.get("eps_ttm"),stmt.get("EPS")),
        "Book Value Per Share":choose(official.get("book_value_per_share"),info.get("bookValue")),
        "Promoter Holding %":number(official.get("promoter_pct")),"Pledged %":number(official.get("pledged_pct")),
+       "Institutional Holding %":choose(number(official.get("institutional_pct")) if number(official.get("institutional_pct")) is not None and 0<=number(official.get("institutional_pct"))<=100 else None,100*number(info.get("heldPercentInstitutions")) if number(info.get("heldPercentInstitutions")) is not None and 0<=number(info.get("heldPercentInstitutions"))<=1 else None),
        "GNPA %":number(official.get("gnpa_pct")),"NNPA %":number(official.get("nnpa_pct")),
        "NIM %":number(official.get("nim_pct")),"Capital Adequacy %":number(official.get("capital_adequacy_pct"))}
     specs=[]

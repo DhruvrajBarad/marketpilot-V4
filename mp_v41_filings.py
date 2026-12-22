@@ -110,7 +110,7 @@ def parse_xbrl(xml,period,entity_id,basis="ANNUAL"):
 def _xbrl(url,period,entity,basis):
     try:return parse_xbrl(get_bytes(url),period,entity,basis)
     except Exception:return {}
-METRIC_KEYS=("roe","roce","profit_margin","revenue_growth_yoy","profit_growth_yoy","debt_equity","current_ratio","interest_coverage","free_cash_flow","operating_cashflow","revenue","net_income","ebit","equity","debt","cash","assets","eps_ttm","book_value_per_share","promoter_pct","pledged_pct","gnpa_pct","nnpa_pct","nim_pct","capital_adequacy_pct","piotroski_score")
+METRIC_KEYS=("roe","roce","profit_margin","revenue_growth_yoy","profit_growth_yoy","debt_equity","current_ratio","interest_coverage","free_cash_flow","operating_cashflow","revenue","net_income","ebit","equity","debt","cash","assets","eps_ttm","book_value_per_share","promoter_pct","pledged_pct","institutional_pct","gnpa_pct","nnpa_pct","nim_pct","capital_adequacy_pct","piotroski_score")
 def extract_facts(r):
     r=r.copy()
     facts={k:number(r.get(k)) for k in METRIC_KEYS}

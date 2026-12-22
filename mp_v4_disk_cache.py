@@ -6,31 +6,43 @@ from pathlib import Path
 from datetime import datetime, timezone
 import pandas as pd
 import io
+from mp_v45_storage import Backend, UPSERT, merge_backup, export_backup
 
 def scope(key):
     return hashlib.sha256(str(key).encode()).hexdigest()
 class DiskCache:
-    def __init__(self,directory):
+    def __init__(self,directory,database_url=""):
         self.path=Path(directory)/"marketpilot_v4.sqlite3"
-    def _db(self):
-        self.path.parent.mkdir(parents=True,exist_ok=True)
-        db=sqlite3.connect(self.path,timeout=10)
-        db.execute("CREATE TABLE IF NOT EXISTS objects (kind TEXT, key TEXT, payload TEXT, saved TEXT, PRIMARY KEY(kind,key))")
-        return db
+        self.local=Backend(self.path)
+        self.backend=Backend(self.path,database_url) if database_url else self.local
+    @property
+    def remote(self):return self.backend.remote
+    def _db(self):return self.backend.db()
+    def history_db(self):return self.local.db()
+    def check(self):self.backend.check()
+    def migrate_local(self):
+        if not self.remote or not self.path.is_file():return {}
+        found=self.get_strict("migration_v45","local_sqlite_v44")
+        if found:return {}
+        result=merge_backup(self.path,self.backend)
+        if not self.put("migration_v45","local_sqlite_v44",json.dumps(result)):
+            raise sqlite3.OperationalError("Migration checkpoint unavailable")
+        return result
+    def backup(self,path):return export_backup(self.backend,path)
+    def restore(self,path):return merge_backup(path,self.backend)
     def put(self,kind,key,payload):
         try:
-            with self._db() as db:
-                db.execute("INSERT OR REPLACE INTO objects VALUES(?,?,?,?)",(kind,key,payload,datetime.now(timezone.utc).isoformat()))
+            with (self.history_db() if kind=="history" else self._db()) as db:
+                db.execute(UPSERT,(kind,key,payload,datetime.now(timezone.utc).isoformat()))
             db.close()
             return True
         except (OSError,sqlite3.Error,ValueError): return False
+    def get_strict(self,kind,key):
+        with (self.history_db() if kind=="history" else self._db()) as db:
+            return db.execute("SELECT payload,saved FROM objects WHERE kind=? AND key=?",(kind,key)).fetchone()
     def get(self,kind,key):
-        try:
-            with self._db() as db:
-                found=db.execute("SELECT payload,saved FROM objects WHERE kind=? AND key=?",(kind,key)).fetchone()
-            db.close()
-            return found
-        except (OSError,sqlite3.Error): return None
+        try:return self.get_strict(kind,key)
+        except (OSError,sqlite3.Error):return None
     def history_key(self,key,identity,interval,session):
         return json.dumps([scope(key),identity,interval,session.end.isoformat()],separators=(",",":"))
     def save_history(self,key,frame):
@@ -38,9 +50,9 @@ class DiskCache:
         try:
             identity=json.loads(key)[:-1]
             prefix=json.dumps(identity,separators=(",",":"))[:-1]+","
-            with self._db() as db:
+            with self.history_db() as db:
                 db.execute("DELETE FROM objects WHERE kind='history' AND substr(key,1,?)=? AND key!=?",(len(prefix),prefix,key))
-                db.execute("INSERT OR REPLACE INTO objects VALUES(?,?,?,?)",("history",key,frame.to_json(orient="split",date_format="iso"),datetime.now(timezone.utc).isoformat()))
+                db.execute(UPSERT,("history",key,frame.to_json(orient="split",date_format="iso"),datetime.now(timezone.utc).isoformat()))
             db.close()
             return True
         except (OSError,sqlite3.Error,ValueError): return False

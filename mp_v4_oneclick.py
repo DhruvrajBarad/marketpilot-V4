@@ -120,7 +120,7 @@ def full_report(inventory,scored,mode=None,post=False):
     # The primary report is strict: an old quote is retained only as diagnostic
     # evidence, never as the live LTP. Incomplete components remain visible but
     # a final V4 score and recommendation require a live, fully ranked row.
-    result["Last received LTP"]=result["LTP"] if not post else pd.NA
+    if "Last received LTP" not in result:result["Last received LTP"]=result["LTP"] if not post else pd.NA
     live=result["Feed Status"].eq("HISTORICAL" if post else "LIVE") & result.Token.notna()
     if post:
         if {"Trading Date","Last Candle Time","Report Type"}.issubset(result.columns):
@@ -132,7 +132,8 @@ def full_report(inventory,scored,mode=None,post=False):
     else:
         result["Report Type"]="LIVE"
     result.loc[~live,"LTP"]=pd.NA
-    result.loc[~live | ~result["Analysis Status"].eq("COMPLETE"),"Rank"]=pd.NA
+    stable=result.get("Research Engine",pd.Series("",index=result.index)).isin(["V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH"])
+    result.loc[(~live & ~stable) | ~result["Analysis Status"].eq("COMPLETE"),"Rank"]=pd.NA
     incomplete=result["Rank"].isna()
     result.loc[incomplete,"Common Score /100"]=pd.NA
     if "Recommendation" not in result: result["Recommendation"]="DATA INCOMPLETE"
@@ -290,7 +291,7 @@ class OneClickReport:
                 # Checkpoint only meaningful ranked reports; report time and snapshot labels are explicit.
                 if self.saved_at is None or self.saved_identity is None or identity[:3]!=self.saved_identity[:3] or (now-self.saved_at).total_seconds()>=60:
                     self._save_snapshot(run,frame,live,now)
-            if post: return live
+            if post or getattr(run,"stable_research",False): return live
             identity=(id(run),mode,tuple(sorted(holdings)))
             if self.snapshot_key!=identity:
                 self.last_shortlist=None; self.snapshot_key=identity

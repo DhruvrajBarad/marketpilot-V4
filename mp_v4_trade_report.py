@@ -11,12 +11,12 @@ MODES={"Intraday":(1.0,1.5),"Swing":(1.5,2.0)}
 BUY_ACTIONS={"STRONG BUY","BUY WATCH"}
 SHORTLIST_COLUMNS=[
     "Exchange","Symbol","LTP","Recommendation","Buy Price","Target Price 1","Target Price 2",
-    "Stop Loss 1","Stop Loss 2","LTP Type","Trading Date","Session End IST","Last Trade IST","Report IST","Mode","V4 Score /100",
+    "Stop Loss 1","Stop Loss 2","Setup Status","Entry Status","Risk Alert","News Alert","News Published IST","News Alert State","Research Price","Research scored at","Last Candle Time","Trailing Reference","Opening Gap %","LTP Type","Trading Date","Session End IST","Last Trade IST","Report IST","Mode","V4 Score /100",
     "Risk / Share (SL2)","R:R T1","R:R T2","Plan Status",
     "Entry Low","Entry High","Data Confidence /100","Trade Confirmation","Liquidity Status","Event Risk",
     "Risk Adjusted Momentum","RVOL","Level Status","Historical Sample Size","Historical T1 Hit %","Historical T2 Hit %",
     "Historical SL1 Hit %","Historical SL2 Hit %","Validation Status","Target Method",
-    "Replay Sample Size","Replay T1 Hit %","Replay T2 Hit %","Replay SL1 Hit %","Replay SL2 Hit %","Replay T1 95% CI Low","Replay T1 95% CI High","Replay Status",
+    "Replay Sample Size","Replay T1 Hit %","Replay T2 Hit %","Replay SL1 Hit %","Replay SL2 Hit %","Replay T1 95% CI Low","Replay T1 95% CI High","Replay Status","Swing 5D Sample Size","Swing 5D T1 Hit %","Swing 5D T2 Hit %","Swing 5D SL1 Hit %","Swing 5D SL2 Hit %","Swing 5D Status","Swing 10D Sample Size","Swing 10D T1 Hit %","Swing 10D T2 Hit %","Swing 10D SL1 Hit %","Swing 10D SL2 Hit %","Swing 10D Status","Swing 20D Sample Size","Swing 20D T1 Hit %","Swing 20D T2 Hit %","Swing 20D SL1 Hit %","Swing 20D SL2 Hit %","Swing 20D Status",
 ]
 
 def number(value):
@@ -63,6 +63,7 @@ def plan_for_row(row):
     fields=("Entry","Target 1","Target 2","Stop Loss 1","Stop Loss 2")
     e,t1,t2,s1,s2=(number(row.get(c)) for c in fields)
     ltp=number(row.get("LTP")); atr=number(row.get("ATR"))
+    if ltp is None and row.get("Research Engine") in {"V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH"}:ltp=number(row.get("Research Price"))
     if any(x is None for x in (e,t1,t2,s1,s2,ltp,atr)) or not 0<s2<s1<e<t1<t2 or min(ltp,atr)<=0:
         return {"Plan Status":"LEVELS UNAVAILABLE — verify candles / price precision"}
     risk=round(e-s2,2)
@@ -84,20 +85,26 @@ def build_shortlist(frame,mode,now,post=False):
     wanted={"Rank","Mode","Feed Status","Analysis Status","Recommendation","Exchange","Symbol","LTP","Common Score /100"}
     if frame is None or frame.empty or not wanted.issubset(frame.columns):
         return pd.DataFrame(columns=SHORTLIST_COLUMNS)
-    mask=(frame["Mode"].eq(mode)&frame["Feed Status"].eq("HISTORICAL" if post else "LIVE")&frame["Analysis Status"].eq("COMPLETE")&
+    stable=frame.get("Research Engine",pd.Series("",index=frame.index)).isin(["V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH"])
+    mask=(frame["Mode"].eq(mode)&(frame["Feed Status"].eq("HISTORICAL" if post else "LIVE")|stable)&frame["Analysis Status"].eq("COMPLETE")&
           frame.Rank.notna()&frame["Recommendation"].isin(BUY_ACTIONS))
     candidates=frame.loc[mask].sort_values("Rank",kind="stable")
     rows=[]
     for row in candidates.to_dict("records"):
         ltp=number(row.get("LTP")); score=number(row.get("Common Score /100"))
-        if ltp is None or ltp<=0 or score is None or not 0<=score<=100: continue
-        if not post and not all(within_window(age_seconds(now,row.get(name))) for name in ("Last Trade Time","Last Tick Time","Receive Time")): continue
+        is_stable=row.get("Research Engine") in {"V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH"}
+        if ((post or not is_stable) and (ltp is None or ltp<=0)) or score is None or not 0<=score<=100: continue
+        if not post and not all(within_window(age_seconds(now,row.get(name))) for name in ("Last Trade Time","Last Tick Time","Receive Time")):
+            if not is_stable:continue
+            ltp=None;row["LTP"]=None;row["Entry Status"]="WAITING FOR FRESH TICK"
         if post and (row.get("Report Type")!="POST MARKET" or not row.get("Trading Date") or not row.get("Session End IST")): continue
         plan=plan_for_row(row)
+        if is_stable and plan.get("Buy Price") is not None:plan["Plan Status"]=row.get("Entry Status","RESEARCH ONLY")
         if post and plan.get("Buy Price") is not None:
             plan["Plan Status"]="POST MARKET WATCHLIST — revalidate next session"
         rows.append({"Exchange":row["Exchange"],"Symbol":row["Symbol"],"LTP":ltp,
-                     "Recommendation":row["Recommendation"],"Mode":mode,"LTP Type":"LAST CLOSE" if post else "LIVE",
+                     "Recommendation":row["Recommendation"],"Mode":mode,"LTP Type":"LAST CLOSE" if post else "LIVE" if ltp is not None else "UNAVAILABLE",
+                     **{name:row.get(name) for name in ("Setup Status","Entry Status","Risk Alert","News Alert","News Published IST","News Alert State","Research Price","Research scored at","Last Candle Time","Trailing Reference","Opening Gap %")},
                      "Trading Date":row.get("Trading Date") if post else now.date().isoformat(),"Session End IST":row.get("Session End IST") if post else "",
                      "Last Trade IST":ist_string(row.get("Last Trade Time")),"Report IST":ist_string(now),
                      "V4 Score /100":score,**plan,**{name:row.get(name) for name in SHORTLIST_COLUMNS[SHORTLIST_COLUMNS.index("Plan Status")+1:]}})
@@ -108,6 +115,7 @@ def historical_shortlist(frame):
     previous=frame.copy(deep=True)
     previous["LTP Type"]="LAST VALIDATED"
     previous["Plan Status"]="HISTORICAL ONLY — no current signal"
+    previous["Entry Status"]="HISTORICAL ONLY"
     return previous
 
 def make_excel(frame,shortlist):

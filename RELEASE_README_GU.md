@@ -1,2 +1,3 @@
-# MarketPilot V4.2 — Automatic Research & Historical Replay
-Read V42_AUTOMATIC_RESEARCH_GU.md first and README_GU.md for setup. Replace all project files. Existing private Secrets remain private. No order placement. Source/model access and actual results depend on runtime availability; no performance promise.
+# MarketPilot V4.5 — Durable Research & Historical Calibration
+
+પ્રથમ V45_STORAGE_CALIBRATION_GU.md વાંચો. V4.4 news recovery અને V4.3 mode-specific setup માટે જૂની guides પણ સામેલ છે. GitHubમાં બધા source files replace કરો, Secrets અને હાલની private data files સાચવો. કોઈ trade order મૂકાતો નથી.
