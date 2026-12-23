@@ -47,4 +47,8 @@ from mp_v44_news_journal import NewsJournal, parse_rss
 from mp_v44_events import EventMixin
 from mp_v45_storage import Backend,merge_backup,export_backup
 from mp_v45_historical import observations,start_job
+from mp_v47_research import medium_term, evidence_review
+from mp_v47_cache import warm_intraday, read, save
+from mp_v47_provider import ProviderGuard
+from mp_v48_calibration import AdaptiveCalibration, evaluate_live, outcome, capture_frame
 print("Helper imports: OK")

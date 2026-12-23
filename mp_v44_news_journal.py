@@ -77,11 +77,12 @@ def match_headline(title,aliases):
 
 import copy
 import os
+from collections import OrderedDict
 
 class NewsJournal:
     def __init__(self,cache,key,now):
         self.cache=cache;self.scope=scope(key+"|v44-news");self.start=now
-        self.state={};self.lock=RLock()
+        self.state={};self.lock=RLock();self.committed=OrderedDict()
         old=cache.get_strict("news_cursor_v44",self.scope) if cache else None
         try:self.state=json.loads(old[0]) if old else {}
         except Exception:pass
@@ -115,13 +116,19 @@ class NewsJournal:
                 payload={**row,"News time status":label,"published_at":pub.isoformat(),"detected_at":now.isoformat()}
                 result.append((self.scope,provider,ident,pub.isoformat(),now.isoformat(),json.dumps(payload,ensure_ascii=True)))
             except Exception:continue
-        with self._db() as db:
-            db.executemany("INSERT INTO v44_news_journal VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",result)
-            # Default: retain saved headlines indefinitely. Optional explicit retention.
-            try:retention=max(0,int(os.getenv("MP_NEWS_RETENTION_DAYS","0")))
-            except ValueError:retention=0
-            if retention:db.execute("DELETE FROM v44_news_journal WHERE scope=? AND published<?",(self.scope,(now-timedelta(days=retention)).isoformat()))
-        db.close()
+        # Finite in-memory dedup of already committed provider/story keys.
+        # A failed transaction is never marked committed.
+        with self.lock:
+            unique={(r[1],r[2]):r for r in result if (r[1],r[2]) not in self.committed}
+            if not unique:return
+            with self._db() as db:
+                db.executemany("INSERT INTO v44_news_journal VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",list(unique.values()))
+                try:retention=max(0,int(os.getenv("MP_NEWS_RETENTION_DAYS","0")))
+                except ValueError:retention=0
+                if retention:db.execute("DELETE FROM v44_news_journal WHERE scope=? AND published<?",(self.scope,(now-timedelta(days=retention)).isoformat()))
+            db.close()
+            for key in unique:self.committed[key]=None
+            while len(self.committed)>20000:self.committed.popitem(last=False)
     def read(self,limit=500):
         if not self.cache:return pd.DataFrame()
         with self._db() as db:

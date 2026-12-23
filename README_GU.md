@@ -1,6 +1,8 @@
-# MarketPilot V4.5 — Durable Research & Historical Calibration
+# MarketPilot V4.8 — Forward Outcome Monitoring & Adaptive Weightage
 
-**નવી આવૃત્તિ માટે પ્રથમ [V45_STORAGE_CALIBRATION_GU.md](V45_STORAGE_CALIBRATION_GU.md) વાંચો.** V4.4 news setup માટે [V44_NEWS_CALIBRATION_GU.md](V44_NEWS_CALIBRATION_GU.md). નીચેની જૂની આવૃત્તિની setup સૂચનાઓ હજુ લાગુ પડે છે; V4.4માં news catch-up અને validationનાં ફેરફારોને પ્રાથમિકતા.
+**પ્રથમ [V48_FORWARD_MONITORING_GU.md](V48_FORWARD_MONITORING_GU.md) વાંચો.** V4.8ના validated adaptive weightage નિયમો અગાઉની guidesના calibration defaultsને supersede કરે છે. V4.7 research માટે [V47_RESEARCH_QUALITY_GU.md](V47_RESEARCH_QUALITY_GU.md).
+
+**નવી આવૃત્તિ માટે પ્રથમ [V46_REPORT_FIRST_GU.md](V46_REPORT_FIRST_GU.md) વાંચો.** Persistent storage માટે [V45_STORAGE_CALIBRATION_GU.md](V45_STORAGE_CALIBRATION_GU.md). V4.4 news setup માટે [V44_NEWS_CALIBRATION_GU.md](V44_NEWS_CALIBRATION_GU.md). નીચેની જૂની આવૃત્તિની setup સૂચનાઓ હજુ લાગુ પડે છે; V4.4માં news catch-up અને validationનાં ફેરફારોને પ્રાથમિકતા.
 
 # MarketPilot V4.3 — Completed-Candle Mode-wise Master Report
 

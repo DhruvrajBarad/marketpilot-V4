@@ -94,7 +94,15 @@ def snapshot(q_inc,a_inc,q_bal,a_bal,q_cf,a_cf):
     fcf=cfo-abs(capex) if None not in (cfo,capex) else None
     roce=ratio(ebit,d+e-c) if None not in (d,e,c) else None
     fscore,criteria=piotroski(a_inc,a_bal,a_cf)
-    return {"Revenue":revenue,"Net Income":profit,"Operating Income":ebit,"EPS":eps,"Total Debt":d,"Equity":e,
+    # Four contiguous annual EPS observations, positive denominators only.
+    # No inferred volatility from missing years, negative bases or quarterly EPS.
+    annual=columns(a_inc)[:5];eps_variability=None
+    if len(annual)>=4 and all(340<=(pd.Timestamp(a)-pd.Timestamp(b)).days<=390 for a,b in zip(annual,annual[1:])):
+        vals=[get(a_inc,EPS,c) for c in annual]
+        if all(v is not None and v>0 for v in vals):
+            growths=[a/b-1 for a,b in zip(vals,vals[1:])]
+            eps_variability=round(float(np.std(growths,ddof=1)*100),2)
+    return {"Annual EPS Growth Variability %":eps_variability,"Revenue":revenue,"Net Income":profit,"Operating Income":ebit,"EPS":eps,"Total Debt":d,"Equity":e,
             "Cash":c,"Free Cash Flow":fcf,"Operating Cash Flow":cfo,"TTM revenue":rev,"TTM net income":net,
             "Statement Revenue Growth":growth(revenue,get(inc,REV,prior)),"Statement Profit Growth":growth(profit,get(inc,PROFIT,prior)),
             "QoQ Revenue Growth":growth(revenue,get(inc,REV,qoq)),"QoQ Profit Growth":growth(profit,get(inc,PROFIT,qoq)),

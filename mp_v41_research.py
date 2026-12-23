@@ -57,11 +57,12 @@ def momentum(daily,benchmark=None):
     values=[]
     for n,label in ((21,"1M"),(63,"3M"),(126,"6M"),(252,"12M")):
         r=ret(c,n);out[f"Momentum {label} %"]=round(r,2) if r is not None else None
+        if n in (126,252):out[f"Relative Momentum {label} %"]=None
         if n in (126,252) and r is not None:
-            if b is not None:
+            if b is not None and b.index[-1]==c.index[-1]:
                 # Align actual dates before computing the relative return.
                 aligned=pd.concat([c.rename("s"),b.rename("b")],axis=1,join="inner").dropna()
-                sr,br=ret(aligned.s,n),ret(aligned.b,n)
+                sr,br=(ret(aligned.s,n),ret(aligned.b,n)) if len(aligned)>n and aligned.index[-n-1]==c.index[-n-1] else (None,None)
                 out[f"Relative Momentum {label} %"]=round(sr-br,2) if sr is not None and br is not None else None
             v=number(c.pct_change().tail(n).std()*np.sqrt(252)*100)
             if v and v>0:values.append(r/v)

@@ -9,6 +9,7 @@ from mp_v4_market import resolve_instrument
 import mp_v4_analysis_core as core
 from mp_v41_research import TECH_FIELDS, momentum, liquidity
 from mp_v41_filings import adjusted_history
+from mp_v47_research import medium_term
 
 def completed_bars(raw,session,interval):
     f=clean_history(raw)
@@ -112,12 +113,9 @@ class PostMarketRun(AutoAnalysisRun):
         daily,action=adjusted_history(daily,item,self.now(),self.exchange_sources)
         raw=daily if self.mode=="Swing" else adjusted_history(raw,item,self.now(),self.exchange_sources)[0]
         five,_=adjusted_history(five,item,self.now(),self.exchange_sources)
-        factors={**momentum(daily,self.benchmarks.get(item["Exchange"])),**liquidity({},daily,post=True),
+        factors={**momentum(daily,self.benchmarks.get(item["Exchange"])),
+                 **(medium_term(daily,self.benchmarks.get(item["Exchange"])) if self.mode=="Swing" else {}),**liquidity({},daily,post=True),
                  "Corporate Action Status":action,"Market Regime":self.regimes.get(item["Exchange"],"UNKNOWN")}
-        if self.signal_archive:self.signal_archive.evaluate(item["Exchange"]+":"+item["Symbol"],self.mode,raw,self.now(),action)
-        if getattr(self,"calibration",None):
-            try:self.calibration.resolve(self.mode,item["Exchange"]+":"+item["Symbol"],raw,self.now(),self.open,action)
-            except Exception:pass
         tech,err=core.analyze_stock(item["Symbol"],item["Exchange"],"1y" if self.mode=="Swing" else "14d",
             "1d" if self.mode=="Swing" else "15m",self.mode,self.broad.get(item["Exchange"],"UNKNOWN"),
             raw_override=raw,daily_override=daily,now_fn=self.now,open_fn=lambda now:False,include_chart=False,five_override=five,stable_research=getattr(self,"stable_research",False))
@@ -132,7 +130,7 @@ class PostMarketRun(AutoAnalysisRun):
         tech.update({"Candle time":raw.index[-1],"Analyzed At IST":self.now().isoformat(timespec="seconds"),
                      "Session Close Price":float(daily.Close.iloc[-1])})
         with self.lock:
-            self.history[token]={"day":self.session.day,"daily":daily,"intraday":raw if self.mode=="Intraday" else pd.DataFrame()}
+            self.history[token]={"day":self.session.day,"daily":daily,"intraday":raw if self.mode=="Intraday" else pd.DataFrame(),"factors":factors}
             self.tech[token]=tech;self.history_errors.pop(token,None);self.history_retry.pop(token,None)
             self._publish(token,self.now())
     def report(self,holdings=()):

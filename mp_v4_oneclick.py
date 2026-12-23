@@ -153,7 +153,7 @@ class OneClickReport:
         self.cache=cache; self.auto_transition=auto_transition
         self.now_fn=now_fn or (lambda:datetime.now(IST))
         self.config=None; self.scheduler_stop=Event(); self.scheduler=None
-        self.saved_at=None; self.saved_identity=None; self.saved_revision=None
+        self.saved_at=None; self.saved_identity=None; self.saved_revision=None; self.pending_snapshot=None
         self.transition_error=None; self.retry_at=None
     def _ensure_scheduler(self):
         if not self.auto_transition or self.scheduler and self.scheduler.is_alive(): return
@@ -162,34 +162,61 @@ class OneClickReport:
         def loop():
             while not stop.wait(15):
                 try:
-                    with self.lock:
-                        self._transition()
-                        self._checkpoint_post()
+                    with self.lock:self._transition()
+                    # Do not hold the service/UI lock during DB writes.
+                    self._checkpoint_background()
                 except Exception:
                     # Retry next clock check; never promote a historical report to live.
                     pass
         self.scheduler=Thread(target=loop,name="MarketPilot-session-clock",daemon=True)
         self.scheduler.start()
-    def _checkpoint_post(self):
-        # Local snapshot only; no API health polling or provider requests here.
-        run=self.controller.current()
-        if not self.cache or not run or not getattr(run,"is_post",False) or self.universe is None:return
-        now=run.now()
-        if self.saved_at and self.saved_identity and self.saved_identity[0]==id(run) and (now-self.saved_at).total_seconds()<60:return
-        with run.lock:
-            if not run.tech or self.saved_revision==(id(run),run.revision):return
-        frame=self._frame(run,())
-        if frame.Rank.notna().any():
-            self._save_snapshot(run,frame,build_shortlist(frame,run.mode,now,post=True),now)
-    def _save_snapshot(self,run,frame,shortlist,now):
+    def _due_snapshot(self,run,now):
+        return (self.saved_at is None or self.saved_identity is None
+                or self.saved_identity[:3]!=(id(run),run.mode,bool(getattr(run,"is_post",False)))
+                or (now-self.saved_at).total_seconds()>=60)
+    def _checkpoint_background(self):
+        """One bounded most-recent snapshot, prepared outside the UI thread.
+        Also works while a live or post-market report has no browser refresh."""
+        with self.lock:
+            run=self.controller.current()
+            if not self.cache or not run or self.universe is None or run.stop_event.is_set():return
+            now=run.now()
+            if not self._due_snapshot(run,now):return
+            pending=self.pending_snapshot
+            self.pending_snapshot=None
+            inv=self.universe.inventory
+            if pending and (pending[0] is not run or (now-pending[3]).total_seconds()>30):pending=None
+            if not pending and getattr(run,"is_post",False) and self.saved_revision==(id(run),run.revision):return
+        if pending:
+            _,frame,shortlist,observed,revision=pending
+        else:
+            with run.lock:
+                if not run.tech:return
+            revision=getattr(run,"revision",None)
+            frame=self._frame(run,(),inventory=inv)
+            observed=run.now()
+            shortlist=build_shortlist(frame,run.mode,observed,post=bool(getattr(run,"is_post",False)))
+        if frame.empty or not frame.Rank.notna().any():return
+        with self.lock:
+            if self.controller.current() is not run or run.stop_event.is_set():return
+        self._save_snapshot(run,frame,shortlist,observed,revision)
+    def _save_snapshot(self,run,frame,shortlist,now,revision=None):
         if getattr(run,"signal_archive",None):run.signal_archive.record(frame,now)
+        if getattr(run,"calibration",None) and hasattr(run.calibration,"review"):
+            try:
+                from mp_v48_calibration import capture_frame
+                if not run.stop_event.is_set():
+                    capture_frame(run,frame,run.now());run.calibration_capture_error=None
+            except Exception as exc:run.calibration_capture_error=type(exc).__name__  # retry on next checkpoint
         if self.cache.save_report(run.api_key,run.mode,frame,shortlist):
-            self.saved_at=now
-            self.saved_revision=(id(run),getattr(run,"revision",None))
-            self.saved_identity=(id(run),run.mode,bool(getattr(run,"is_post",False)),int(frame.Rank.notna().sum()))
-    def _frame(self,run,holdings):
+            with self.lock:
+                if self.controller.current() is run:
+                    self.saved_at=now
+                    self.saved_revision=(id(run),revision)
+                    self.saved_identity=(id(run),run.mode,bool(getattr(run,"is_post",False)),int(frame.Rank.notna().sum()))
+    def _frame(self,run,holdings,inventory=None):
         post=bool(getattr(run,"is_post",False))
-        frame=full_report(self.universe.inventory,run.report(holdings),run.mode,post=post)
+        frame=full_report(self.universe.inventory if inventory is None else inventory,run.report(holdings),run.mode,post=post)
         now=run.now()
         frame["Report IST"]=now.isoformat(timespec="seconds")
         if post and run.session:
@@ -214,7 +241,7 @@ class OneClickReport:
             if not post:
                 self.manager.start(key,access,self.universe.mapped.instrument_token.astype(int).tolist())
             self.controller.start(self.manager,key,access,self.universe.mapped,master,mode,calendar,aliases,post=post,cache=self.cache,now_fn=self.now_fn)
-            self.last_shortlist=None; self.snapshot_key=None
+            self.last_shortlist=None; self.snapshot_key=None; self.pending_snapshot=None
             self.started_at=now;self.transition_error=None;self.retry_at=None
         except Exception as exc:
             self.controller.stop();self.manager.stop()
@@ -243,13 +270,13 @@ class OneClickReport:
             same_symbols=bool((same_post or (not post and same_socket)) and len(prior.items)==len(tokens) and all(prior.items.get(int(r.instrument_token),{}).get("Symbol")==r.tradingsymbol and prior.items.get(int(r.instrument_token),{}).get("Exchange")==r.exchange for r in universe.mapped.itertuples()))
             if same_symbols and prior.mode==mode and not prior.stop_event.is_set():
                 if self.universe is None or not self.universe.inventory.equals(universe.inventory):
-                    self.last_shortlist=None; self.snapshot_key=None
+                    self.last_shortlist=None; self.snapshot_key=None; self.pending_snapshot=None
                 self.universe=universe
                 self.config=(key,access,mode,master,calendar,aliases)
                 self.sources={"NSE":"Nifty Indices constituent CSV","BSE":source}
                 self._ensure_scheduler()
                 return universe
-            self.last_shortlist=None; self.snapshot_key=None
+            self.last_shortlist=None; self.snapshot_key=None; self.pending_snapshot=None
             try:
                 if post or not same_socket:
                     if prior: prior.stop()
@@ -269,7 +296,7 @@ class OneClickReport:
             return universe
     def current(self,key,access,holdings=(),mode=None):
         with self.lock:
-            if self.config and self.config[0:2]==(key,access):
+            if not self.auto_transition and self.config and self.config[0:2]==(key,access):
                 self._transition()
             run=self.controller.current()
             if run is None or self.universe is None or not key or not access or run.api_key!=key or run.access!=access:
@@ -287,10 +314,11 @@ class OneClickReport:
             post=bool(getattr(run,"is_post",False))
             live=build_shortlist(frame,mode,now,post=post)
             if self.cache and not holdings and frame is not None and frame.Rank.notna().any():
-                identity=(id(run),mode,post,int(frame.Rank.notna().sum()))
-                # Checkpoint only meaningful ranked reports; report time and snapshot labels are explicit.
-                if self.saved_at is None or self.saved_identity is None or identity[:3]!=self.saved_identity[:3] or (now-self.saved_at).total_seconds()>=60:
-                    self._save_snapshot(run,frame,live,now)
+                if self._due_snapshot(run,now):
+                    # Latest-wins, bounded to one frame. The normal dashboard never
+                    # serializes or writes an archive snapshot synchronously.
+                    if self.auto_transition:self.pending_snapshot=(run,frame,live,now,None)
+                    else:self._save_snapshot(run,frame,live,now)
             if post or getattr(run,"stable_research",False): return live
             identity=(id(run),mode,tuple(sorted(holdings)))
             if self.snapshot_key!=identity:
@@ -310,4 +338,4 @@ class OneClickReport:
             self.controller.stop()
             self.manager.stop()
             self.universe=None; self.sources={}; self.started_at=None
-            self.last_shortlist=None; self.snapshot_key=None
+            self.last_shortlist=None; self.snapshot_key=None; self.pending_snapshot=None

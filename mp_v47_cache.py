@@ -1,0 +1,94 @@
+"""Restart cache for valid research and raw same-session Zerodha REST candles.
+Expiry is absolute. No credentials, no fabricated data, no render-thread I/O."""
+from datetime import timedelta
+import json,math
+import pandas as pd
+from mp_v4_disk_cache import scope
+from mp_v41_research import number
+
+KIND="research_factors_v47"
+def key(account,company,part,mode):
+    return scope(account)+":"+scope(company)+":"+part+":"+("all" if part=="fundamental" else mode)
+
+def encode(value):
+    if isinstance(value,dict):return {str(k):encode(v) for k,v in value.items()}
+    if isinstance(value,(list,tuple)):return [encode(v) for v in value]
+    if isinstance(value,(bool,str,int)) or value is None:return value
+    if isinstance(value,float):return value if math.isfinite(value) else None
+    if hasattr(value,"isoformat"):return value.isoformat()
+    if hasattr(value,"item"):return encode(value.item())
+    raise TypeError("Unsupported cache value")
+
+def read(cache,account,company,part,mode,now):
+    if not cache or part not in {"fundamental","news"}:return None
+    try:
+        found=cache.get(KIND,key(account,company,part,mode))
+        if not found:return None
+        data=json.loads(found[0]);value=data["value"];score=number(value.get("Score"))
+        retrieved=pd.Timestamp(data["retrieved"]);expires=pd.Timestamp(data["expires"])
+        n=pd.Timestamp(now)
+        cap=timedelta(hours=6) if part=="fundamental" else timedelta(minutes=5 if mode=="Intraday" else 15)
+        if not (value.get("Available") is True and score is not None and 0<=score<=10
+                and retrieved.tzinfo is not None and expires.tzinfo is not None
+                and retrieved<=n<expires<=retrieved+cap):return None
+        return {"value":value,"retrieved":retrieved.to_pydatetime(),"expires":expires.to_pydatetime()}
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError,OSError):return None
+
+def save(cache,account,company,part,mode,entry):
+    if not cache or part not in {"fundamental","news"}:return False
+    try:
+        v=entry["value"];score=number(v.get("Score"))
+        if not v.get("Available") or score is None or not 0<=score<=10:return False
+        # A cache is not a news archive: keep only scoring/evidence fields.
+        value={k:x for k,x in v.items() if k not in {"Headlines","Relevant Headlines","Impact Headlines"}}
+        payload=json.dumps(encode({**entry,"value":value}),allow_nan=False,separators=(",",":"))
+        if len(payload)>131072:return False
+        return cache.put(KIND,key(account,company,part,mode),payload)
+    except (ValueError,TypeError,OverflowError,OSError):return False
+
+def event_allows(entry,event,part,now):
+    if not event:return True
+    try:
+        if part=="news" and pd.Timestamp(now)>=pd.Timestamp(event["until"]):return True
+        relevant=part=="news" or (part=="fundamental" and event.get("category") in {"RESULTS","GUIDANCE"})
+        return not relevant or (not (part=="news" and event.get("pending")) and
+                                pd.Timestamp(entry["retrieved"])>=pd.Timestamp(event["detected"]))
+    except (ValueError,TypeError,KeyError):return False
+
+def warm_intraday(run,token,now,interval,days):
+    """Reuse only today’s raw REST cache. After a restart fetch just the current
+    date if more completed bars are due; never cache partial or sampled WS bars."""
+    from mp_v4_auto_analysis import clean_history
+    from mp_v43_stable import expected_bar
+    minutes=15 if interval=="15minute" else 5
+    cut=pd.Timestamp(now)-pd.Timedelta(minutes=minutes,seconds=60 if getattr(run,"stable_research",False) else 0)
+    if not run.cache or not hasattr(run.open,"session") or not getattr(run,"stable_research",False):
+        f=run._fetch(token,days,interval)
+        return f.loc[f.index<=cut] if not f.empty else f
+    session=run.open.session(now.date())
+    if not session:
+        f=run._fetch(token,days,interval)
+        return f.loc[f.index<=cut] if not f.empty else f
+    item=run.items[token]
+    ck=run.cache.history_key(run.api_key,[int(token),item["Exchange"],item["Symbol"]],
+                             interval+"-raw-live-v47",session)
+    expected=expected_bar(session,now,minutes)
+    start=pd.Timestamp(session.start)
+    def valid(f):
+        f=clean_history(f)
+        if f.empty:return f
+        older=f.index.date<session.day
+        today=(f.index>=start)&(f.index<=expected)&((f.index-start)%pd.Timedelta(minutes=minutes)==pd.Timedelta(0)) if expected is not None else False
+        return f.loc[older|today]
+    def complete(f):
+        return expected is None or pd.date_range(start,expected,freq=f"{minutes}min").isin(f.index).all()
+    cached=valid(run.cache.read_history(ck))
+    if len(cached)>=60:
+        if complete(cached):return cached
+        new=valid(run._fetch(token,1,interval))
+        current=new.loc[new.index.date==session.day] if not new.empty else new
+        f=clean_history(pd.concat([cached,current]))
+    else:f=valid(run._fetch(token,days,interval))
+    # Cache only even when today's grid is incomplete: next read attempts repair.
+    if len(f)>=60:run.cache.save_history(ck,f)
+    return f

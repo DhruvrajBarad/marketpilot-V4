@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from threading import Event, RLock, Thread
 from zoneinfo import ZoneInfo
 import time
+import os
 import numpy as np
 import pandas as pd
 from mp_v4_freshness import evaluate_tick, candle_matches_fresh_trade, timestamp, within_window, age_seconds
@@ -15,6 +16,8 @@ from mp_v41_research import TECH_FIELDS, liquidity, momentum, regime, news_asses
 from mp_v41_filings import company_id, rows_for, financial_record, event_assessment, adjusted_history
 from mp_v41_signal_validation import SignalArchive, MIN_SAMPLE
 from mp_v42_exchange import ExchangeSources
+from mp_v47_research import medium_term, evidence_review
+from mp_v47_cache import warm_intraday, read as read_factor, save as save_factor, event_allows
 
 IST = ZoneInfo("Asia/Kolkata")
 OHLCV = ["Open","High","Low","Close","Volume"]
@@ -89,11 +92,13 @@ def score_row(tech,research,now,holding=False):
                      (5 if f.get("Filing Published") and (f.get("Filing Facts Count") or 0)>=3 else 0)+(5 if liquid in {"OK","HISTORICAL TURNOVER OK / DEPTH NOT LIVE"} else 0),1)
     hard_risk=liquid in {"LOW TURNOVER","WIDE SPREAD"} or "MATERIAL RISK" in event or "CORPORATE ACTION REVIEW" in event or "REVIEW" in corporate or tech.get("Level Status") in {"LEVELS UNAVAILABLE","WIDE RISK DISTANCE"}
     if hard_risk and action in {"STRONG BUY","BUY WATCH"}:action="HOLD"
+    quality_review=evidence_review(tech,f,n,now)
     confirmation="REVIEW"
     if not full:confirmation="DATA INCOMPLETE"
     elif hard_risk:confirmation="RISK FILTER"
     elif action in {"STRONG BUY","BUY WATCH"} and tech.get("Timeframe Confirmation")=="ALIGNED" and tech.get("Signal")=="BUY SETUP" and (liquid=="OK" or tech.get("_stable_research") and liquid=="HISTORICAL TURNOVER OK / DEPTH NOT LIVE") and event!="UNAVAILABLE" and "UPCOMING" not in event and confidence>=70 and f.get("Filing Published") and (f.get("Filing Facts Count") or 0)>=3 and tech.get("Market Regime") not in {"BEARISH","HIGH VOLATILITY"} and tech.get("Level Status")!="RESISTANCE BEFORE T1":
         confirmation="CONFIRMED"
+    if confirmation=="CONFIRMED" and quality_review:confirmation="EVIDENCE REVIEW"
     if action=="STRONG BUY" and confirmation!="CONFIRMED":action="BUY WATCH"
     # Post-market recommendations are always research/watchlists, not live confirmations.
     fm=f.get("Metrics") or {}
@@ -110,6 +115,8 @@ def score_row(tech,research,now,holding=False):
             "Provider update time":f.get("Provider Updated Time"),"News method":n.get("Method"),
             "News latest publication":n.get("Latest Publication"),"FinBERT Headlines":n.get("FinBERT Headlines"),"Eligible News Headlines":n.get("Eligible News Headlines"),"News sources":n.get("Sources"),
             "Sector method":s.get("Method"),"Data Confidence /100":confidence,"Trade Confirmation":confirmation,
+            "Research Review":quality_review or "NO ADDITIONAL FLAG", "Statement Basis":f.get("Statement Basis"),
+            "Earnings Quality":f.get("Earnings Quality"),"Annual EPS Growth Variability %":f.get("Annual EPS Growth Variability %"),
             "Event Risk":event,"Event Evidence":n.get("Event Evidence"),"Filing Published":f.get("Filing Published"),"Filing URL":f.get("Filing URL"),
             "Filing Evidence":f.get("Filing Evidence"),"Filing Facts Count":f.get("Filing Facts Count"),"Financial Model":f.get("Financial Model"),
             "Piotroski F-Score":fm.get("Piotroski F-Score"),"EPS TTM":fm.get("EPS TTM"),"Book Value Per Share":fm.get("Book Value Per Share"),
@@ -118,7 +125,7 @@ def score_row(tech,research,now,holding=False):
             "Revenue QoQ":fm.get("Revenue QoQ"),"Profit QoQ":fm.get("Profit QoQ"),
             "GNPA %":fm.get("GNPA %"),"NNPA %":fm.get("NNPA %"),"NIM %":fm.get("NIM %"),"Capital Adequacy %":fm.get("Capital Adequacy %"),
             "AI notes":"; ".join(v4["AI"]["Notes"]),
-            "Calibration Profile":(tech.get("_calibration_profile") or {}).get("id","BASELINE"),"Research scored at":now.isoformat(timespec="seconds"),"_rankable":full}
+            "Calibration Profile":(tech.get("_calibration_profile") or {}).get("id","BASELINE"),"Calibration Weightage":", ".join(f"{k} {v}%" for k,v in (tech.get("_calibration_profile") or {}).get("weights",{}).items()),"Research scored at":now.isoformat(timespec="seconds"),"_rankable":full}
 
 class AutoAnalysisRun:
     """History warm-up, technical scoring, and bounded external research have separate workers."""
@@ -141,7 +148,7 @@ class AutoAnalysisRun:
         self.benchmarks={};self.regimes={};self.company_cache={};self.company_claimed=set()
         self.lock=RLock(); self.index_lock=RLock(); self.stop_event=Event(); self.threads=[]
         self.exchange_sources=ExchangeSources(cache,self.items,self.stop_event) if cache is not None else None
-        self.replay_stats={};self.replay_claimed=set();self.replay_action_seen=set()
+        self.replay_stats={};self.replay_claimed=set();self.replay_action_seen=set();self.validation_claimed=set()
         self.history={}; self.history_retry={}; self.history_errors={}; self.index_history={}
         self.tech={}; self.tech_errors={}; self.research={}; self.research_claimed=set(); self.research_errors={}
         self.rows={}; self.archive={}; self.broad={}; self.broad_day=None; self._running_since=self.now()
@@ -167,34 +174,80 @@ class AutoAnalysisRun:
                     self.company_cache.clear()
                     self.replay_claimed.clear()
             self.stop_event.wait(300)
+    def core_warmup_complete(self):
+        """Attempted coverage, not a claim every source is available."""
+        with self.lock:
+            return all((t in self.history or t in self.history_errors)
+                       and all(p in self.research.get(t,{}) for p in PARTS) for t in self.tokens)
+    def _resolve_archived(self,token,h,now):
+        """Validation is auxiliary: never delay publication of a warmed stock."""
+        item=self.items[token]
+        frame=h.get("daily") if self.mode=="Swing" else h.get("intraday")
+        if frame is None or frame.empty:return
+        action=h.get("factors",{}).get("Corporate Action Status","UNVERIFIED PRICE BASIS")
+        identity=item["Exchange"]+":"+item["Symbol"]
+        if self.signal_archive:
+            try:self.signal_archive.evaluate(identity,self.mode,frame,now,action)
+            except Exception:pass
+        if getattr(self,"calibration",None) and not hasattr(self.calibration,"review"):
+            try:self.calibration.resolve(self.mode,identity,frame,now,self.open,action)
+            except Exception:pass
     def _validation_loop(self):
         if self.cache is None:return
         from mp_v42_replay import replay_metrics,load_or_replay
+        last_calibration_check=None
         while not self.stop_event.is_set():
             active,now,_=self._active()
             if not active:
                 self.stop_event.wait(2);continue
-            if getattr(self,"calibration",None) and (self.calibration.last_capture is None or (now-self.calibration.last_capture).total_seconds()>=60):
-                self.calibration.last_capture=now
+            # Actual live observations are collected even during warm-up; the
+            # expensive fitting/replay work waits for the core report.
+            cal=getattr(self,"calibration",None)
+            if cal and not hasattr(cal,"review") and not getattr(self,"is_post",False) and (cal.last_capture is None or (now-cal.last_capture).total_seconds()>=60):
+                cal.last_capture=now
                 try:
                     from mp_v44_calibration import capture_run
                     capture_run(self,now)
-                    self.calibration_state=self.calibration.update(self.mode,now)
+                except Exception:pass
+            warmed=self.core_warmup_complete()
+            post=bool(getattr(self,"is_post",False))
+            if cal and hasattr(cal,"review"):
+                try:
+                    cal.review(self,now,warmed);self.calibration_review_error=None
+                except Exception as exc:self.calibration_review_error=type(exc).__name__
+            if warmed and self.signal_archive and (self.stats_time is None or (now-self.stats_time).total_seconds()>=300):
+                try:self.stats_cache=self.signal_archive.metrics(self.mode)
+                except Exception:pass
+                self.stats_time=now
+            # Resolve actual archived observations after history is published.
+            # One symbol per iteration, paced to yield CPU/DB capacity.
+            with self.lock:
+                token=next((t for t in self.history if t not in self.validation_claimed),None)
+                if token is not None:
+                    self.validation_claimed.add(token);h=self.history[token].copy()
+            if token is not None:
+                self._resolve_archived(token,h,now)
+                self.stop_event.wait(.15 if warmed else .5)
+                continue
+            # Historical simulations are secondary; default only after close,
+            # after the report's initial complete attempted coverage.
+            if not warmed or not (post or os.getenv("MP_REPLAY_DURING_MARKET","0")=="1"):
+                self.stop_event.wait(3);continue
+            if cal and not hasattr(cal,"review") and (last_calibration_check is None or last_calibration_check!=now.date()):
+                last_calibration_check=now.date()
+                try:self.calibration_state=cal.update(self.mode,now)
                 except Exception:pass
             with self.lock:
                 candidate=next((t for t in self.history if t not in self.replay_claimed),None)
                 if candidate is not None:
                     self.replay_claimed.add(candidate);h=self.history[candidate].copy()
             if candidate is None:
-                self.stop_event.wait(2);continue
-            item=self.items[candidate]
-            frame=h["daily"] if self.mode=="Swing" else h["intraday"]
-            try:
-                # Never use the current incomplete candle or simulate on a known action discontinuity.
-                result=load_or_replay(self.cache,self.api_key,item,self.mode,frame,now,self.exchange_sources)
-            except Exception:
-                result=replay_metrics([],reason="REPLAY UNAVAILABLE")
+                self.stop_event.wait(3);continue
+            item=self.items[candidate];frame=h["daily"] if self.mode=="Swing" else h["intraday"]
+            try:result=load_or_replay(self.cache,self.api_key,item,self.mode,frame,now,self.exchange_sources)
+            except Exception:result=replay_metrics([],reason="REPLAY UNAVAILABLE")
             with self.lock:self.replay_stats[candidate]=result
+            self.stop_event.wait(.25)
     def stop(self):
         self.stop_event.set()
     def _active(self):
@@ -276,12 +329,10 @@ class AutoAnalysisRun:
                     intraday=pd.DataFrame();five=pd.DataFrame()
                     if self.mode=="Intraday":
                         requested_at=self.now()
-                        intraday=self._fetch(token,90 if self.cache is not None else 14,"15minute")
-                        intraday=intraday.loc[intraday.index+pd.Timedelta(minutes=15)<=pd.Timestamp(requested_at)-pd.Timedelta(seconds=60 if getattr(self,"stable_research",False) else 0)]
+                        intraday=warm_intraday(self,token,requested_at,"15minute",90 if self.cache is not None else 14)
                         if len(intraday)<60: raise ValueError("Intraday warm-up requires 60 completed candles")
                         try:
-                            five=self._fetch(token,7,"5minute")
-                            five=five.loc[five.index+pd.Timedelta(minutes=5)<=pd.Timestamp(requested_at)-pd.Timedelta(seconds=60 if getattr(self,"stable_research",False) else 0)]
+                            five=warm_intraday(self,token,requested_at,"5minute",7)
                         except Exception:five=pd.DataFrame()
                     item=self.items[token]
                     if old and old["day"]==now.date() and old.get("factors"):
@@ -291,11 +342,8 @@ class AutoAnalysisRun:
                     five,_=adjusted_history(five,item,now,self.exchange_sources)
                     # Price-based factors cached once per warm-up.
                     factors={**momentum(daily,self.benchmarks.get(item["Exchange"])),
+                             **(medium_term(daily,self.benchmarks.get(item["Exchange"])) if self.mode=="Swing" else {}),
                              **liquidity({},daily,post=True),"Corporate Action Status":action}
-                    if self.signal_archive:self.signal_archive.evaluate(item["Exchange"]+":"+item["Symbol"],self.mode,daily if self.mode=="Swing" else intraday,now,action)
-                    if getattr(self,"calibration",None):
-                        try:self.calibration.resolve(self.mode,item["Exchange"]+":"+item["Symbol"],daily if self.mode=="Swing" else intraday,now,self.open,action)
-                        except Exception:pass
                     if self.stop_event.is_set(): return
                     with self.lock:
                         self.history[token]={"day":now.date(),"daily":daily,"intraday":intraday,"five":five,"factors":factors}
@@ -410,19 +458,28 @@ class AutoAnalysisRun:
     def _select_research(self,now,ticks):
         with self.lock:
             candidates=[]
-            # Price-sensitive news has priority over all routine refresh.
-            for token,event in getattr(self,"urgent_alerts",{}).items():
-                identity=(company_id(self.items[token]),"news")
-                if event.get("pending") and now<pd.Timestamp(event["until"]) and token not in self.research_claimed and identity not in self.company_claimed:
-                    self.research_claimed.add(token);self.company_claimed.add(identity);return token,"news"
+            # Reserve one of the two workers for ordinary universe coverage
+            # when urgent headlines arrive in batches. Entry risk is blocked
+            # immediately for every affected symbol, even while queued.
+            alerts=getattr(self,"urgent_alerts",{})
+            urgent_inflight=any(t in self.research_claimed and e.get("pending")
+                                and now<pd.Timestamp(e["until"]) for t,e in alerts.items())
+            if not urgent_inflight:
+                for token,event in alerts.items():
+                    identity=(company_id(self.items[token]),"news")
+                    if event.get("pending") and now<pd.Timestamp(event["until"]) and now>=getattr(self,"urgent_news_retry",{}).get(token,now) and token not in self.research_claimed and identity not in self.company_claimed:
+                        self.research_claimed.add(token);self.company_claimed.add(identity);return token,"news"
             for position,token in enumerate(self.tokens):
                 if token in self.research_claimed: continue
                 part=self._due_part(token,now)
                 if part:
+                    if part=="news":
+                        if now<getattr(self,"urgent_news_retry",{}).get(token,now):continue
+                        if urgent_inflight and alerts.get(token,{}).get("pending") and now<pd.Timestamp(alerts[token]["until"]):continue
                     identity=(company_id(self.items[token]),part)
                     if part!="sector" and identity in self.company_claimed:continue
                     cached=self.company_cache.get(identity)
-                    if part!="sector" and cached and now<cached["expires"]:
+                    if part!="sector" and cached and now<cached["expires"] and event_allows(cached,alerts.get(token),part,now):
                         self.research.setdefault(token,{})[part]=cached
                         self._publish(token,now)
                         continue
@@ -450,11 +507,27 @@ class AutoAnalysisRun:
             if chosen is None:
                 self.stop_event.wait(2); continue
             token,part=chosen
-            with self.lock:claimed_id=getattr(self,"urgent_alerts",{}).get(token,{}).get("id")
+            with self.lock:
+                claimed_event=dict(getattr(self,"urgent_alerts",{}).get(token,{}))
+                claimed_id=claimed_event.get("id")
+                first=part not in self.research.get(token,{})
             item=self.items[token]; symbol=item["Symbol"]; exchange=item["Exchange"]
             ticker=symbol+(".NS" if exchange=="NSE" else ".BO")
+            cached=read_factor(self.cache,self.api_key,company_id(item),part,self.mode,now) if first and part=="fundamental" else None
+            if cached and not event_allows(cached,claimed_event,part,now):cached=None
+            # A known newer filing must supersede a restart cache.
+            if cached and part=="fundamental":
+                try:
+                    local,_=rows_for("financial_filings",item,now)
+                    automatic=self.exchange_sources.matching("financial_filings",item,now) if self.exchange_sources else []
+                    known=cached["value"].get("Filing Published")
+                    cutoff=pd.Timestamp(known) if known else pd.Timestamp(cached["retrieved"])
+                    if cutoff.tzinfo is None:cutoff=cutoff.tz_localize(IST)
+                    if any(pd.Timestamp(r["published_at"])>cutoff for r in local+automatic):cached=None
+                except Exception:cached=None
             try:
-                if part=="fundamental":
+                if cached:value=cached["value"]
+                elif part=="fundamental":
                     official,_=financial_record(item,now,self.exchange_sources)
                     value=core.fundamental_assessment_v3(ticker,official) if official else core.fundamental_assessment_v3(ticker)
                 elif part=="news":
@@ -488,14 +561,21 @@ class AutoAnalysisRun:
                 available=False
                 with self.lock: self.research_errors[(token,part)]=type(exc).__name__
             done=self.now()
+            if not cached and part=="fundamental" and not value.get("Retrieved UTC"):value["Retrieved UTC"]=done.isoformat()
             with self.lock:
                 self.research_claimed.discard(token)
                 self.company_claimed.discard((company_id(item),part))
                 if self.stop_event.is_set(): return
-                saved={"value":value,"expires":done+timedelta(seconds=(RETRY if part=="fundamental" and self.exchange_sources and not value.get("Filing Published") else getattr(self,"news_ttl",TTL[part]) if part=="news" else TTL[part]) if available else RETRY),"retrieved":done}
+                saved=cached or {"value":value,"expires":done+timedelta(seconds=(RETRY if part=="fundamental" and self.exchange_sources and not value.get("Filing Published") else getattr(self,"news_ttl",TTL[part]) if part=="news" else TTL[part]) if available else RETRY),"retrieved":done}
+                newer=getattr(self,"urgent_alerts",{}).get(token,{})
+                superseded=bool(newer.get("id")!=claimed_id and newer and not event_allows({**saved,"retrieved":now},newer,part,done))
+                if superseded:saved={**saved,"expires":done}
                 self.research.setdefault(token,{})[part]=saved
                 if part!="sector":self.company_cache[(company_id(item),part)]=saved
                 self._publish(token,done)
+            if not cached and not superseded and available and part=="fundamental":
+                save_factor(self.cache,self.api_key,company_id(item),part,self.mode,saved)
+            # News is deliberately refreshed on restart: it is event-sensitive.
             if part=="news" and hasattr(self,"_urgent_news_done"):
                 try:self._urgent_news_done(token,claimed_id,done,value)
                 except Exception:pass
@@ -547,8 +627,6 @@ class AutoAnalysisRun:
         if "Trade Confirmation" in frame:
             frame.loc[caution&frame["Trade Confirmation"].eq("CONFIRMED"),"Trade Confirmation"]="REVIEW"
             frame.loc[caution&frame["Recommendation"].eq("STRONG BUY"),"Recommendation"]="BUY WATCH"
-        if self.signal_archive and (self.stats_time is None or (now-self.stats_time).total_seconds()>=120):
-            self.stats_cache=self.signal_archive.metrics(self.mode);self.stats_time=now
         stats=self.stats_cache[0]
         # No percentages until real forward-resolved sample is sufficient.
         from mp_v41_signal_validation import metrics
@@ -645,6 +723,17 @@ class AutoAnalysisController:
                     new.research={t:{p:e for p,e in v.items() if p=="fundamental" or p=="news" and new.mode==old.mode or p=="sector" and type(new)==type(old) and new.mode==old.mode and not post}
                                   for t,v in old.research.items() if t in new.items and old.items.get(t)==new.items.get(t)}
                     new.archive={t:dict(v) for t,v in old.archive.items() if t in new.items}
+                    # In-flight real news must survive a user mode switch even
+                    # if a durable archive write has not completed yet.
+                    if hasattr(old,"urgent_alerts") and hasattr(new,"urgent_alerts"):
+                        new.urgent_seen={**new.urgent_seen,**old.urgent_seen}
+                        new.bulk_headlines={t:list(v) for t,v in old.bulk_headlines.items() if t in new.items and old.items.get(t)==new.items[t]}
+                        for t,e in old.urgent_alerts.items():
+                            if t not in new.items or old.items.get(t)!=new.items[t] or pd.Timestamp(e["until"])<=pd.Timestamp(new.now()):continue
+                            current=new.urgent_alerts.get(t)
+                            if current and pd.Timestamp(current["published"])>pd.Timestamp(e["published"]):continue
+                            new.urgent_alerts[t]={**e,"pending":True,"mode_results":{}}
+                        new.urgent_revision=len(new.urgent_alerts)
             self.run=new
             self.run.start()
     def stop(self):

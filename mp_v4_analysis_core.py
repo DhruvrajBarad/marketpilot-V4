@@ -10,7 +10,8 @@ from mp_v4_quality import utc_now, corroboration
 from mp_v4_evidence import provider_dates
 from mp_v4_trade_report import levels
 from mp_v41_fundamental import snapshot,assess
-from mp_v41_research import WEIGHTS,enrich_technical,news_assessment,momentum
+from mp_v41_research import WEIGHTS,enrich_technical,news_assessment,momentum,number
+from mp_v47_provider import TARGETED_RSS
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
 def _india_now():
@@ -90,12 +91,22 @@ def fundamental_assessment_v3(ticker: str,official=None):
         info=get_fundamental_profile(ticker) or {}
         stmt=get_financial_statement_snapshot(ticker) or {}
         metrics,score,coverage,model=assess(info,stmt,official)
+    # Cash conversion is compared only inside one reported period/basis.
+    basis=str((official or {}).get("basis") or stmt.get("Statement Basis") or "").upper()
+    classification=" ".join(str((official or {}).get(k) or info.get(k) or "") for k in ("sector","industry")).lower()
+    financial=any(term in classification for term in ("financial","bank","insurance","nbfc"))
+    net=number((official or {}).get("net_income")) if official else number(stmt.get("TTM net income"))
+    flow=number((official or {}).get("operating_cashflow")) if official else number(stmt.get("Operating Cash Flow"))
+    cash_review="CASH FLOW REVIEW" if classification.strip() and not financial and net is not None and net>0 and flow is not None and flow<=0 and (not official or basis in {"ANNUAL","TTM"}) else "NO FLAG / UNKNOWN"
     return {"Available":score is not None,"Score":score,"Coverage":coverage,"Metrics":metrics,
+            "Earnings Quality":cash_review,"Annual EPS Growth Variability %":stmt.get("Annual EPS Growth Variability %"),
             "Profile":{**info,**({"sector":official.get("sector") or info.get("sector")} if official else {})},
             "Statements":stmt,"Financial Model":model,
             "Data Source":("Official exchange filing / XBRL evidence"+(" + external research" if stmt else "") if official else "Yahoo Finance / yfinance (external research)"),
             "Retrieved UTC":info.get("Retrieved UTC") or stmt.get("Retrieved UTC"),
             "Statement Period":official.get("period") if official else stmt.get("Statement Period"),
+            "Statement Basis":official.get("basis") if official else stmt.get("Statement Basis"),
+            "Equity Evidence":"NONPOSITIVE" if number((official or {}).get("equity",stmt.get("Equity"))) is not None and number((official or {}).get("equity",stmt.get("Equity")))<=0 else "NO FLAG / UNKNOWN",
             "Provider Updated Time":official.get("published_at") if official else None,"Filing Published":official.get("published_at") if official else None,
             "Filing URL":official.get("source_url") if official else None,
             "Filing Evidence":official.get("source_state") if official else "UNAVAILABLE",
@@ -111,12 +122,14 @@ def fetch_comprehensive_news(symbol: str, company_name: str = "", limit: int = 2
     collected, seen = [], set()
     import xml.etree.ElementTree as ET
     for query in queries[:query_limit]:
+        if not TARGETED_RSS.allow():break
         url = "https://news.google.com/rss/search?q=" + quote_plus(query + " when:14d") + "&hl=en-IN&gl=IN&ceid=IN:en"
         try:
             import requests
             response = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (compatible; MarketPilotResearch/3.0)"}, timeout=12)
             response.raise_for_status()
             root = ET.fromstring(response.content)
+            TARGETED_RSS.success()
             for item in root.findall(".//item"):
                 title = (item.findtext("title") or "").strip()
                 link = (item.findtext("link") or "").strip()
@@ -131,7 +144,9 @@ def fetch_comprehensive_news(symbol: str, company_name: str = "", limit: int = 2
                     seen.add(key)
                     collected.append({"title": title, "link": link, "published": published,
                                       "source": source, "snippet": snippet[:700], "query": query})
-        except Exception:
+        except Exception as exc:
+            status=getattr(getattr(exc,"response",None),"status_code",None)
+            TARGETED_RSS.failure(rate_limited=status==429)
             continue
     def pub_key(item):
         try:

@@ -12,8 +12,10 @@ from mp_v41_research import TECH_FIELDS, trend, liquidity
 from mp_v41_signal_validation import SignalArchive
 import mp_v4_analysis_core as core
 
+from mp_v47_research import FIELDS as V47_FIELDS
+
 ENGINE="V4.4 COMPLETED RESEARCH"
-FIELDS=tuple(dict.fromkeys((*TECH_FIELDS,"Price","Signal","RSI","ADX","EMA20","EMA50","EMA200","Volume Ratio","ATR","Entry","Stop Loss","Stop Loss 1","Stop Loss 2","Target 1","Target 2","Risk Reward","Market Trend","Daily Confirmation","Long Trend","52W High","52W Low","52W High Distance %","Trailing Reference","Previous Close","Session Return %","Sector Relative Session %","Sector Peer Coverage")))
+FIELDS=tuple(dict.fromkeys((*TECH_FIELDS,*V47_FIELDS,"Price","Signal","RSI","ADX","EMA20","EMA50","EMA200","Volume Ratio","ATR","Entry","Stop Loss","Stop Loss 1","Stop Loss 2","Target 1","Target 2","Risk Reward","Market Trend","Daily Confirmation","Long Trend","52W High","52W Low","52W High Distance %","Trailing Reference","Previous Close","Session Return %","Sector Relative Session %","Sector Peer Coverage")))
 def today_session(calendar,now):
     return calendar.session(now.date()) if hasattr(calendar,"session") else TradingCalendar(library=False).session(now.date())
 
@@ -117,7 +119,8 @@ def overlay(row,tech,tick,q,now,post,entry5,ready,latest,latched):
     return latched
 
 from mp_v44_events import EventMixin
-from mp_v44_calibration import Calibration,default_profile
+from mp_v44_calibration import default_profile
+from mp_v48_calibration import AdaptiveCalibration
 
 class StableMixin(EventMixin):
     def __init__(self,*a,**kw):
@@ -125,8 +128,8 @@ class StableMixin(EventMixin):
         self.stable_research=True;self.plans={};self.latches={};self.entry5={};self.revision=0
         self.news_ttl=300 if self.mode=="Intraday" else 900
         if self.cache:self.signal_archive=SignalArchive(self.cache,self.api_key+"|v44")
-        self.calibration=Calibration(self.cache,self.api_key) if self.cache else None
-        self.calibration_profile=self.calibration.profile(self.mode) if self.calibration else default_profile(self.mode)
+        self.calibration=AdaptiveCalibration(self.cache,self.api_key) if self.cache else None
+        self.calibration_profile=self.calibration.profile(self.mode,self.now()) if self.calibration else default_profile(self.mode)
         self.calibration_state=self.calibration.status(self.mode) if self.calibration else {"status":"NO DURABLE CACHE"}
         self._init_events()
     def start(self):
@@ -146,7 +149,7 @@ class StableMixin(EventMixin):
         vals,states=research_at(research,now)
         # Only candle changes or meaningful research evidence can reissue a setup.
         f,n,s=(vals[p] for p in PARTS)
-        key=(str(tech.get("Candle time")),f.get("Filing Published"),f.get("Statement Period"),f.get("Score"),
+        key=(str(tech.get("Candle time")),f.get("Filing Published"),f.get("Statement Period"),f.get("Score"),f.get("Coverage"),f.get("Filing Facts Count"),f.get("Equity Evidence"),f.get("Statement Basis"),f.get("Earnings Quality"),n.get("Confidence"),tech.get("Medium Term Evidence"),
              n.get("Event Risk"),n.get("Event Evidence"),n.get("Latest Publication"),n.get("Score") if token in self.urgent_alerts else None,(self.urgent_alerts.get(token,{}).get("id"),self.urgent_alerts.get(token,{}).get("pending")),s.get("Score Swing") if self.mode=="Swing" else s.get("Score"),tech.get("Sector Relative Session %"))
         old=self.plans.get(token)
         if old and old[0]==key:return
@@ -162,6 +165,7 @@ class StableMixin(EventMixin):
         saved=frame[["Recommendation","Trade Confirmation"]].copy()
         frame=super().enrich_report(frame)
         frame[["Recommendation","Trade Confirmation"]]=saved
+        frame["Calibration Status"]=(self.calibration_state or {}).get("status","COLLECTING OBSERVATIONS")
         caution=(frame["Breadth Coverage %"].ge(50)&frame["Market Breadth %"].lt(35))|frame["Valuation Review"].eq("ABOVE PEER RANGE")
         blocked=caution & frame["Entry Status"].eq("LIVE ENTRY CONFIRMED")
         frame.loc[blocked,"Entry Status"]="RISK REVIEW / BLOCKED"

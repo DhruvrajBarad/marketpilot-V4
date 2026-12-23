@@ -57,7 +57,7 @@ def other_mode(run):
 class EventMixin:
     """Mixin on stable engine. One shared urgent ledger, no 1000-symbol duplicate WebSocket."""
     def _init_events(self):
-        self.urgent_alerts={};self.urgent_seen={};self.urgent_revision=0;self.urgent_wake=Event();self.urgent_retry={}
+        self.urgent_alerts={};self.urgent_seen={};self.urgent_revision=0;self.urgent_wake=Event();self.urgent_retry={};self.urgent_news_retry={}
         self.news_journal=NewsJournal(self.cache,self.api_key,self.now());self.bulk_headlines={};self.news_aliases=build_aliases(self.items)
         self.urgent_key=scope(self.api_key)+"|events-v44"
         if self.cache:
@@ -79,7 +79,11 @@ class EventMixin:
         try:self.cache.put("urgent_events_v44",self.urgent_key,json.dumps(data,allow_nan=False))
         except Exception:pass
     def _start_events(self):
-        for name,fn in (("urgent-news",self._urgent_loop),("market-rss",self._market_news_loop),("urgent-research",self._urgent_recalc_loop)):
+        tasks=[("urgent-news",self._urgent_loop),("market-rss",self._market_news_loop)]
+        # The selected mode is recalculated by its normal urgent-priority
+        # research queue. Companion-mode extra history calls are opt-in.
+        if os.getenv("MP_COMPANION_NEWS_RESEARCH","0")=="1":tasks.append(("urgent-research",self._urgent_recalc_loop))
+        for name,fn in tasks:
             t=Thread(target=fn,name="MarketPilot-"+name,daemon=True);self.threads.append(t);t.start()
     def _urgent_loop(self):
         if self.exchange_sources is None or os.getenv("MP_AUTO_EXCHANGE","1")=="0" or os.getenv("MP_URGENT_NEWS","1")=="0":return
@@ -165,13 +169,14 @@ class EventMixin:
                     if row.get("publication_known") and eligible and is_impact(row):
                         for t in tokens:mapped.append((t,row))
                 except (KeyError,ValueError,TypeError):continue
-        for provider,group in archive.items():self.news_journal.record(provider,group,now)
         changed=[]
         for t,row in mapped:
             if self._register_urgent(t,row,now,official=True):changed.append(row)
         if changed:
+            self.urgent_wake.set()
             self.exchange_sources._merge("events",changed,now)
-            self._persist_events();self.urgent_wake.set()
+            self._persist_events()
+        for provider,group in archive.items():self.news_journal.record(provider,group,now)
     def _register_urgent(self,token,event,now,official,already_researched=False):
         if self.stop_event.is_set():return False
         eid=event_id(event);it=self.items[token]
@@ -190,38 +195,48 @@ class EventMixin:
                 "detected":now.isoformat(),"source":str(event.get("source_url",""))[:500],
                 "evidence":("RECOVERED EXCHANGE ANNOUNCEMENT" if (pd.Timestamp(now)-pd.Timestamp(event["published_at"])).total_seconds()>86400 else "EXCHANGE ANNOUNCEMENT") if official else "HEADLINE / NOT FACT VERIFIED",
                 "category":category,"until":(now+timedelta(hours=2)).isoformat(),"pending":not already_researched,"mode_results":{}}
-            self.urgent_retry.pop(token,None)
+            self.urgent_retry.pop(token,None);self.urgent_news_retry.pop(token,None)
             # Invalidate only affected company news; no mass universe rescan.
             if not already_researched:
                 if token in self.research and "news" in self.research[token]:self.research[token]["news"]={**self.research[token]["news"],"expires":now}
                 from mp_v41_filings import company_id
                 self.company_cache.pop((company_id(it),"news"),None)
+                # Announced results/guidance can invalidate earlier fundamentals.
+                if official and category in {"RESULTS","GUIDANCE"}:
+                    if token in self.research and "fundamental" in self.research[token]:
+                        self.research[token]["fundamental"]={**self.research[token]["fundamental"],"expires":now}
+                    self.company_cache.pop((company_id(it),"fundamental"),None)
             self.urgent_revision+=1
             if already_researched:self._publish(token,now)
         return True
     def _headline_alerts(self,token,value,now):
         item=self.items[token]
-        self.news_journal.record("Google News / targeted research",[{**x,"Matched Symbols":item["Exchange"]+":"+item["Symbol"]} for x in value.get("Relevant Headlines",[])],now)
-        if value.get("Relevant Headlines"):self.news_journal.checkpoint("Google News / targeted research",now,"OK / TARGETED NONEXHAUSTIVE")
+        available=bool(value.get("Available") and value.get("Score") is not None)
         for event in value.get("Impact Headlines",[])[:12]:
             try:
-                if 0<=(pd.Timestamp(now)-pd.Timestamp(event["published_at"])).total_seconds()<=MAX_ALERT_AGE.total_seconds() and self._register_urgent(token,event,now,False,already_researched=True):
-                    self._persist_events();self.urgent_wake.set()
+                if 0<=(pd.Timestamp(now)-pd.Timestamp(event["published_at"])).total_seconds()<=MAX_ALERT_AGE.total_seconds() and self._register_urgent(token,event,now,False,already_researched=available):
+                    if not available:self.urgent_news_retry[token]=now+timedelta(minutes=2)
+                    self.urgent_wake.set();self._persist_events()
             except Exception:continue
+        self.news_journal.record("Google News / targeted research",[{**x,"Matched Symbols":item["Exchange"]+":"+item["Symbol"]} for x in value.get("Relevant Headlines",[])],now)
+        if value.get("Relevant Headlines"):self.news_journal.checkpoint("Google News / targeted research",now,"OK / TARGETED NONEXHAUSTIVE")
     def _urgent_news_done(self,token,claimed_id,done,value):
         # A fetch started before a new event may not clear its pending state.
         with self.lock:
             event=self.urgent_alerts.get(token)
             if event and event["id"]==claimed_id:
-                event["pending"]=False;event["mode_results"]={};event["researched"]=done.isoformat()
-                self.urgent_revision+=1
-                # Results may imply new quarterly data. Avoid stale fundamental reuse.
-                if event["category"] in {"RESULTS","GUIDANCE"}:
-                    from mp_v41_filings import company_id
-                    part=self.research.get(token,{}).get("fundamental")
-                    if part:part["expires"]=done
-                    self.company_cache.pop((company_id(self.items[token]),"fundamental"),None)
-                self._publish(token,done)
+                if not (value.get("Available") and value.get("Score") is not None):
+                    self.urgent_news_retry[token]=done+timedelta(minutes=2)
+                else:
+                    self.urgent_news_retry.pop(token,None)
+                    event["pending"]=False;event["mode_results"]={};event["researched"]=done.isoformat()
+                    self.urgent_revision+=1
+                    if event["category"] in {"RESULTS","GUIDANCE"}:
+                        from mp_v41_filings import company_id
+                        part=self.research.get(token,{}).get("fundamental")
+                        if part:part["expires"]=done
+                        self.company_cache.pop((company_id(self.items[token]),"fundamental"),None)
+                    self._publish(token,done)
         self._headline_alerts(token,value,done)
         self.urgent_wake.set()
     def _event_overlay(self,token,row,now,event):
@@ -249,7 +264,7 @@ class EventMixin:
         while not self.stop_event.is_set():
             active,now,_=self._active()
             task=None
-            if active:
+            if active and self.core_warmup_complete():
                 with self.lock:
                     for token,event in self.urgent_alerts.items():
                         if pd.Timestamp(event["until"])<=pd.Timestamp(now) or event["pending"]:continue
@@ -314,5 +329,5 @@ class EventMixin:
         with self.lock:
             if self.urgent_alerts.get(token,{}).get("id")==eid and not self.stop_event.is_set():
                 if self.urgent_alerts[token].get("mode_results")!=result:
-                    self.urgent_alerts[token]["mode_results"]=result;self.urgent_revision+=1
+                    self.urgent_alerts[token]["mode_results"]=result
         self._persist_events()
