@@ -82,15 +82,17 @@ def get_financial_statement_snapshot(ticker: str):
     except Exception as exc:
         return {"_error": str(exc)}
 
-def fundamental_assessment_v3(ticker: str,official=None):
-    metrics,score,coverage,model=assess({}, {}, official)
+def fundamental_assessment_v3(ticker: str,official=None,classification=None):
+    details={}
+    metrics,score,coverage,model=assess({}, {}, official,details)
     if official and coverage>=70 and official.get("sector"):
         info={"sector":official.get("sector"),"industry":official.get("industry"),"shortName":official.get("company_name")}
         stmt={}
     else:
         info=get_fundamental_profile(ticker) or {}
+        if classification and not info.get("sector"):info={**classification,**{k:v for k,v in info.items() if v is not None and v!=""}}
         stmt=get_financial_statement_snapshot(ticker) or {}
-        metrics,score,coverage,model=assess(info,stmt,official)
+        metrics,score,coverage,model=assess(info,stmt,official,details)
     # Cash conversion is compared only inside one reported period/basis.
     basis=str((official or {}).get("basis") or stmt.get("Statement Basis") or "").upper()
     classification=" ".join(str((official or {}).get(k) or info.get(k) or "") for k in ("sector","industry")).lower()
@@ -98,7 +100,7 @@ def fundamental_assessment_v3(ticker: str,official=None):
     net=number((official or {}).get("net_income")) if official else number(stmt.get("TTM net income"))
     flow=number((official or {}).get("operating_cashflow")) if official else number(stmt.get("Operating Cash Flow"))
     cash_review="CASH FLOW REVIEW" if classification.strip() and not financial and net is not None and net>0 and flow is not None and flow<=0 and (not official or basis in {"ANNUAL","TTM"}) else "NO FLAG / UNKNOWN"
-    return {"Available":score is not None,"Score":score,"Coverage":coverage,"Metrics":metrics,
+    return {"Available":score is not None,"Score":score,"Coverage":coverage,"Metrics":metrics,**details,
             "Earnings Quality":cash_review,"Annual EPS Growth Variability %":stmt.get("Annual EPS Growth Variability %"),
             "Profile":{**info,**({"sector":official.get("sector") or info.get("sector")} if official else {})},
             "Statements":stmt,"Financial Model":model,
@@ -435,30 +437,48 @@ def safe_number(value):
     except (TypeError, ValueError, OverflowError):
         return None
 
+def sector_index_for(sector):
+    """Match complete, ordered sector terms, never substrings ('it' in capital)."""
+    import re
+    key=" ".join(re.findall(r"[a-z0-9]+",str(sector or "").lower()))
+    aliases={**SECTOR_INDEX_MAP,"fast moving consumer goods":"^CNXFMCG",
+             "consumer staples":"^CNXFMCG","oil and gas":"^CNXENERGY",
+             "oil gas and consumable fuels":"^CNXENERGY","information technology services":"^CNXIT"}
+    for term in sorted(aliases,key=len,reverse=True):
+        if re.search(r"(?<![a-z0-9])"+re.escape(term)+r"(?![a-z0-9])",key):
+            return aliases[term]
+    return None
+
 def sector_assessment_for_stock(ticker: str, sector: str, exchange: str, *, history_provider):
     index_ticker = "NIFTY 500" if exchange == "NSE" else "BSE 500"
-    sector_key = str(sector or "").lower()
-    sector_ticker = next((v for k, v in SECTOR_INDEX_MAP.items() if k in sector_key), None)
+    sector_ticker = sector_index_for(sector)
     stock = history_provider(ticker, "6mo", "1d")
     benchmark = history_provider(index_ticker, "6mo", "1d")
-    if benchmark is None or benchmark.empty:
+    # Relative comparison must end on the same completed session and cover
+    # the same trading-day window, not a shortened stale intersection.
+    def usable(frame,ref,size=22):
+        return (frame is not None and ref is not None and len(frame)>=size and len(ref)>=size
+                and not frame.index.has_duplicates and not ref.index.has_duplicates
+                and frame.index[-1]==ref.index[-1] and ref.index[-size:].isin(frame.index).all())
+    if not usable(benchmark,stock):
         index_ticker="^NSEI" if exchange=="NSE" else "^BSESN"
         benchmark=history_provider(index_ticker,"6mo","1d")
+    if not usable(benchmark,stock):
+        return {"Available":False,"Score":None,"Sector":sector,"Method":"Missing/stale or incomplete Zerodha stock/benchmark session window"}
     sector_hist = history_provider(sector_ticker, "6mo", "1d") if sector_ticker else pd.DataFrame()
-    if stock is None or benchmark is None or stock.empty or benchmark.empty:return {"Available":False,"Score":None,"Sector":sector,"Method":"Missing Zerodha stock or benchmark"}
-    aligned=stock.index.intersection(benchmark.index)
-    stock=stock.loc[aligned];benchmark=benchmark.loc[aligned]
-    if sector_hist is not None and not sector_hist.empty:sector_hist=sector_hist.loc[sector_hist.index.intersection(aligned)]
-
-    def returns(frame):
-        if frame is None or frame.empty or len(frame) < 22:
-            return None, None
-        c = frame["Close"].dropna()
-        if len(c)<22 or (c<=0).any():return None,None
-        r1 = (float(c.iloc[-1]) / float(c.iloc[-22]) - 1) * 100
-        r3 = (float(c.iloc[-1]) / float(c.iloc[-min(64, len(c))]) - 1) * 100 if len(c) >= 64 else None
-        return r1, r3
-    sr1, sr3 = returns(stock); br1, br3 = returns(benchmark); xr1, xr3 = returns(sector_hist)
+    # Compare exact stock windows. 3M only if all 64 sessions are available.
+    def returns(frame,ref):
+        if not usable(frame,ref):return None,None
+        c=pd.to_numeric(frame.loc[ref.index[-22:],"Close"],errors="coerce")
+        if len(c)!=22 or not np.isfinite(c).all() or (c<=0).any():return None,None
+        r1=(float(c.iloc[-1])/float(c.iloc[0])-1)*100
+        r3=None
+        if usable(frame,ref,64):
+            longer=pd.to_numeric(frame.loc[ref.index[-64:],"Close"],errors="coerce")
+            if np.isfinite(longer).all() and (longer>0).all():
+                r3=(float(longer.iloc[-1])/float(longer.iloc[0])-1)*100
+        return r1,r3
+    sr1,sr3=returns(stock,stock);br1,br3=returns(benchmark,stock);xr1,xr3=returns(sector_hist,stock)
     if sr1 is None or br1 is None:
         return {"Available": False, "Score": None, "Sector": sector, "Method": "Insufficient historical data"}
     rel1 = sr1 - br1
@@ -477,7 +497,7 @@ def sector_assessment_for_stock(ticker: str, sector: str, exchange: str, *, hist
         swing=.5*score+.5*long_score
         method+=" + 6/12m volatility-adjusted momentum"
     return {"Available": True, "Score": round(float(np.clip(score, 0, 10)), 1),"Score Swing":round(float(np.clip(swing,0,10)),1),
-            "Sector": sector,**m,
+            "Sector": sector,"Coverage":100 if xr1 is not None else 50,**m,
             "Stock 1M %": round(sr1, 2), "Stock 3M %": round(sr3, 2) if sr3 is not None else None,
             "Index 1M %": round(br1, 2), "Relative 1M %": round(rel1, 2),
             "Sector index 1M %": round(xr1, 2) if xr1 is not None else None,
@@ -490,7 +510,7 @@ def integrated_score_v3(technical, fundamental, news, sector):
         ("Technical", technical.get("Score"), 35, 100),
         ("Fundamental", fundamental.get("Score"), 30, fundamental.get("Coverage", 0)),
         ("News", news.get("Score"), 20, 100 if news.get("Available") else 0),
-        ("Sector", sector.get("Score"), 15, 100 if sector.get("Available") else 0),
+        ("Sector", sector.get("Score"), 15, (safe_number(sector.get("Coverage")) if sector.get("Coverage") is not None else 100) if sector.get("Available") else 0),
     ]
     effective = [(name, val, weight * max(0, min(100, float(coverage or 0))) / 100, weight, coverage)
                  for name, val, weight, coverage in components if val is not None and pd.notna(val)]
@@ -565,10 +585,12 @@ def master_score_v4(technical, fundamental, news, sector, holding=False, policy=
     parts=[("Technical",safe_number(technical.get("Score")),100),
            ("Fundamental",safe_number(fundamental.get("Score")),safe_number(fundamental.get("Coverage")) or 0),
            ("News",safe_number(news.get("Score")),100 if news.get("Available") else 0),
-           ("Sector",safe_number(sector.get("Score")),100 if sector.get("Available") else 0)]
-    used=[(n,v,weights[n]*float(np.clip(c,0,100))/100) for n,v,c in parts if v is not None]
+           ("Sector",safe_number(sector.get("Score")),(safe_number(sector.get("Coverage")) if sector.get("Coverage") is not None else 100) or 0 if sector.get("Available") else 0)]
+    used=[(n,v,weights[n]*float(np.clip(c,0,100))/100) for n,v,c in parts if v is not None and 0<=v<=10 and c>0]
+    points={n:v/10*w for n,v,w in used}
+    earned=sum(points.values())
     effective=sum(w for _,_,w in used)
-    score=round(float(np.clip(sum(np.clip(v,0,10)/10*w for _,v,w in used)/effective*100,0,100)),1) if effective else None
+    score=round(float(np.clip(earned/effective*100,0,100)),1) if effective else None
     coverage=round(effective,1)
     action=master_recommendation(score,coverage,technical,fundamental,news,sector,holding,strong=policy["strong"] if policy else 80)
-    return {"Score":score,"Coverage":coverage,"Action":action,"AI":ai,"Components":{n:round(v,1) for n,v,_ in used}}
+    return {"Score":score,"Coverage":coverage,"Earned Points":round(earned,2) if effective else None,"Points":{n:round(v,2) for n,v in points.items()},"Action":action,"AI":ai,"Components":{n:round(v,1) for n,v,_ in used}}

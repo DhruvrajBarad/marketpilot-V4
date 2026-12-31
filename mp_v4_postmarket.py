@@ -37,7 +37,7 @@ class PostMarketRun(AutoAnalysisRun):
         self.session=session_for(self.open,self.now())
         self.revision=0
     def start(self):
-        for name,fn in (("post-history",self._history_loop),("post-research-1",self._research_loop),("post-research-2",self._research_loop),("sources",self._source_loop),("validation",self._validation_loop)):
+        for name,fn in (("post-history",self._history_loop),("post-research-1",lambda:self._research_loop(prefer_sector=True)),("post-research-2",self._research_loop),("sources",self._source_loop),("validation",self._validation_loop)):
             t=Thread(target=fn,name="MarketPilot-"+name,daemon=True);self.threads.append(t);t.start()
     def _active(self):
         now=self.now()
@@ -70,7 +70,7 @@ class PostMarketRun(AutoAnalysisRun):
         if ckey and self.now()>=self.session.end+timedelta(minutes=2): self.cache.save_history(ckey,f)
         return f
     def _read_index(self,ticker,period="6mo",interval="1d"):
-        token,_=resolve_instrument(self.master,ticker,self.aliases)
+        token=self._index_token(ticker)
         if token is None: return pd.DataFrame()
         with self.index_lock:
             cached=self.index_history.get(token)

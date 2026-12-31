@@ -64,11 +64,12 @@ class Upgrade(TestCase):
         event=normalize_event({"symbol":"ABC","subject":"Dividend","an_dt":"18-Dec-2026 16:00:00"},NOW,"NSE")
         self.assertEqual(event["event_date_basis"],"ANNOUNCEMENT DATE ONLY")
         self.assertIsNone(normalize_event({"symbol":"ABC","subject":"Fraud"},NOW,"NSE"))
-    def test_missing_finbert_not_rules(self):
+    def test_missing_finbert_conservative_rules(self):
         news=[{"title":"ABC profit rises","Published UTC":NOW.isoformat()}]
         with patch("mp_v41_research._finbert",return_value=None):
             v=news_assessment(news,NOW,"ABC","ABC")
-            self.assertFalse(v["Available"]);self.assertIsNone(v["Score"])
+            self.assertTrue(v["Available"]);self.assertGreater(v["Score"],5);self.assertLess(v["Confidence"],45)
+            self.assertEqual(v["FinBERT Headlines"],0)
         with patch("mp_v41_research._finbert",return_value=lambda text,**kw:[{"label":"negative","score":.95}]):
             v=news_assessment(news,NOW,"ABC","ABC")
             self.assertTrue(v["Available"]);self.assertLess(v["Score"],5);self.assertEqual(v["FinBERT Headlines"],1)

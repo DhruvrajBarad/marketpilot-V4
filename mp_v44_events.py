@@ -246,7 +246,7 @@ class EventMixin:
                     "News Review Until":event["until"],"News Alert State":"RESEARCH QUEUED" if event["pending"] else "REVIEW WINDOW",
                     "Risk Alert":"NEWS IMPACT REVIEW — "+event["category"],"Entry Status":"NEWS RISK REVIEW / BLOCKED"})
         # Do not present prior BUY classification as actionable during re-analysis.
-        if row.get("Recommendation") in {"STRONG BUY","BUY WATCH"}:
+        if row.get("Recommendation") in {"STRONG BUY","BUY WATCH","AVOID – DATA INCOMPLETE"}:
             row["Previous Recommendation"]=row["Recommendation"];row["Recommendation"]="HOLD — NEWS REVIEW"
     def alert_table(self):
         now=pd.Timestamp(self.now())

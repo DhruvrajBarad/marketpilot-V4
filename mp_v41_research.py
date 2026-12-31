@@ -139,7 +139,7 @@ def _finbert():
 
 def news_assessment(items,now,company="",symbol="",events=(),mode="Swing"):
     """Company relevance, time decay, event phrasing and deduplication. RSS is not fact verification."""
-    seen=set();records=[];impact=[];relevant=[];model=None;attempted=False;scores=[];weights=[];inferred=0;eligible=0
+    seen=set();records=[];impact=[];relevant=[];model=None;attempted=False;scores=[];weights=[];inferred=0;eligible=0;contextual=0
     names=[x.lower() for x in re.findall(r"[A-Za-z0-9&]+",company) if len(x)>3 and x.lower() not in {"limited","india","company","industries","ltd"}]
     for item in items or []:
         title=str(item.get("title","")).strip();snippet=str(item.get("snippet",""))
@@ -166,16 +166,26 @@ def news_assessment(items,now,company="",symbol="",events=(),mode="Swing"):
         if flagged:impact.append(candidate)
         if not attempted:
             model=_finbert();attempted=True
-        if model is None:continue
-        try:
-            result=model(title[:500],truncation=True)[0]
-            label=str(result["label"]).lower()
-            confidence=number(result["score"])
-            if label not in {"positive","negative","neutral"} or confidence is None or not 0<=confidence<=1:continue
-            sentiment=(1 if label=="positive" else -1 if label=="negative" else 0)*confidence
-            inferred+=1
-            if not flagged and age<=24 and label in {"positive","negative"} and confidence>=.9:impact.append(candidate)
-        except Exception:continue
+        sentiment=None
+        if model is not None:
+            try:
+                result=model(title[:500],truncation=True)[0]
+                label=str(result["label"]).lower()
+                confidence=number(result["score"])
+                if label in {"positive","negative","neutral"} and confidence is not None and 0<=confidence<=1:
+                    sentiment=(1 if label=="positive" else -1 if label=="negative" else 0)*confidence
+                    inferred+=1
+                    if not flagged and age<=24 and label in {"positive","negative"} and confidence>=.9:impact.append(candidate)
+            except Exception:pass
+        if sentiment is None:
+            # Conservative research-only fallback; no inferred neutral score.
+            # Skip ambiguous/conflicting phrases and negation.
+            headline=title.lower()
+            positive=bool(re.search(r"\b(?:raises? guidance|profit (?:rises?|jumps?|surges?)|revenue (?:rises?|jumps?|surges?)|record profit|wins? (?:major |new )?(?:order|contract)|credit rating upgrade)\b",headline))
+            negative=bool(re.search(r"\b(?:cuts? guidance|profit (?:falls?|drops?|slumps?)|revenue (?:falls?|drops?|slumps?)|profit warning|credit rating downgrade|defaults? on|fraud|auditor resignation|regulatory penalty)\b",headline))
+            if positive==negative or re.search(r"\b(?:not|denies|denied|may|could|rumou?r|expected|forecast|versus)\b",headline):continue
+            sentiment=.4 if positive else -.4
+            contextual+=1
         # Unverified headlines are deliberately capped; source count is not truth.
         weight=2**(-age/(12 if mode=="Intraday" else 48))
         records.append((title,stamp.isoformat(),sentiment))
@@ -187,12 +197,13 @@ def news_assessment(items,now,company="",symbol="",events=(),mode="Swing"):
         if direction: scores.append(direction*2);weights.append(2)
     if not weights:
         return {"Available":False,"Score":None,"Confidence":0,"Label":"UNAVAILABLE",
-                "Method":"FinBERT unavailable / inference failed" if eligible else "No relevant timestamped evidence",
+                "Method":"No reliable directional evidence / FinBERT unavailable or inference failed" if eligible else "No relevant timestamped evidence",
                 "FinBERT Headlines":inferred,"Eligible News Headlines":eligible,"Impact Headlines":impact,"Relevant Headlines":relevant}
     score=round(float(np.clip(5+4*sum(scores)/sum(weights),0,10)),1)
     confidence=min(75 if official else 55,25+min(20,len(records)*4)+(30 if official else 0))
+    if contextual and not inferred:confidence=min(confidence,39)
     return {"Available":True,"Score":score,"Label":"POSITIVE" if score>=6.2 else "NEGATIVE" if score<=3.8 else "MIXED / NEUTRAL",
-            "Confidence":confidence,"Method":"FinBERT ONNX INT8 + event evidence" if inferred else "Official event evidence only / FinBERT not used",
+            "Confidence":confidence,"Method":("FinBERT ONNX INT8"+(" + contextual rules" if contextual else "")+" + event evidence") if inferred else "Contextual headline rules / research only" if contextual else "Official event evidence only / FinBERT not used",
             "FinBERT Headlines":inferred,"Eligible News Headlines":eligible,
             "Impact Headlines":impact,"Relevant Headlines":relevant,"Unique Relevant News":len(records),"Official Event Count":len(official),
             "Latest Publication":max((x[1] for x in records),default=None)}

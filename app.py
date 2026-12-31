@@ -1,6 +1,7 @@
 """MarketPilot V4 — one screen, one-click, fixed NSE 500 + BSE 500 report."""
 from __future__ import annotations
 import io
+import hmac
 import os
 import tempfile
 import sqlite3
@@ -28,7 +29,7 @@ try:
     from mp_v4_market import read_aliases
     from official_sources import cached_bse_members,official_download,parse_calendar,session_state,library_session,nse_holidays
     from token_store import load_kite_session,save_kite_session,clear_kite_session
-    from universe500 import read_members,NSE_URL
+    from universe500 import read_members,NSE_URL,read_constituent_metadata,ConstituentMembers
 except ImportError:
     st.error("Mixed or incomplete release. Replace ALL files from the new MarketPilot ZIP and reboot Streamlit.")
     st.stop()
@@ -56,6 +57,20 @@ def get_secret(name,default=""):
     except Exception: value=None
     return str(value or os.getenv(name,default) or "").strip()
 
+# Personal-use deployment: optional independent app password. Configure before
+# exposing the app or make the hosting service app private. Credential never
+# written to reports, SQLite or logs; no default password.
+app_password=get_secret("MP_APP_PASSWORD")
+if app_password and not st.session_state.get("mp_private_app_authorized",False):
+    st.title("MarketPilot V4.9.1")
+    entered=st.text_input("Private app password",type="password",key="mp_private_app_input")
+    if st.button("Unlock MarketPilot"):
+        if hmac.compare_digest(entered.encode("utf-8"),app_password.encode("utf-8")):
+            st.session_state["mp_private_app_authorized"]=True
+            st.rerun()
+        else:st.error("Incorrect password")
+    st.stop()
+
 for option in ("MP_CALIBRATION_AUTO_APPLY","MP_URGENT_NEWS","MP_AUTO_EXCHANGE","MP_COMPANION_NEWS_RESEARCH","MP_REPLAY_DURING_MARKET"):
     setting=get_secret(option)
     if setting in {"0","1"}:os.environ[option]=setting
@@ -78,7 +93,7 @@ def fetch_nse_members():
     response=requests.get(NSE_URL,headers={"User-Agent":"Mozilla/5.0"},timeout=20)
     response.raise_for_status()
     if len(response.content)>5_000_000: raise SetupError("Unexpected NSE constituent file size.")
-    return normalized_members("NSE",read_members(response.content))
+    return ConstituentMembers(normalized_members("NSE",read_members(response.content)),read_constituent_metadata(response.content))
 
 @st.cache_data(ttl=3600,show_spinner=False)
 def load_master(key,access):
@@ -113,12 +128,14 @@ def save_uploaded_members(members):
     """Persist an explicit user-uploaded list; never manufacture constituent data."""
     path=APP_DIR/"data"/"bse500_uploaded.csv"
     path.parent.mkdir(parents=True,exist_ok=True)
+    meta=getattr(members,"metadata",{})
+    saved_members=pd.DataFrame([{"Symbol":x,"Industry":meta.get(x,{}).get("sector",""),"Company Name":meta.get(x,{}).get("shortName",""),"ISIN Code":meta.get(x,{}).get("isin","")} for x in members])
     with tempfile.NamedTemporaryFile(mode="w",encoding="utf-8",newline="",dir=path.parent,delete=False) as f:
         tmp=Path(f.name)
-        pd.DataFrame({"Symbol":members}).to_csv(f,index=False)
+        saved_members.to_csv(f,index=False)
     try: tmp.replace(path)
     finally: tmp.unlink(missing_ok=True)
-    if service.cache and not service.cache.put("bse_upload_v45",scope(api_key),pd.DataFrame({"Symbol":members}).to_csv(index=False)):
+    if service.cache and not service.cache.put("bse_upload_v45",scope(api_key),saved_members.to_csv(index=False)):
         raise OSError("Research store write failed")
 
 def bse_input(upload,bse_url):
@@ -127,7 +144,7 @@ def bse_input(upload,bse_url):
     if bse_url:
         try:
             values,provenance=source_bse(bse_url)
-            return normalized_members("BSE",values),"Configured BSE CSV · "+provenance
+            return ConstituentMembers(normalized_members("BSE",values),getattr(values,"metadata",{})),"Configured BSE CSV · "+provenance
         except Exception:
             # A previously supplied BSE list is a disclosed fallback, never NSE data.
             saved=service.cache.get("bse_upload_v45",scope(api_key))
@@ -157,7 +174,7 @@ try:
     service=get_report_service(get_secret("MP_CACHE_DIR") or str(APP_DIR/"data"/"runtime_cache"),
                                database_url,get_secret("MP_REQUIRE_DURABLE_STORAGE")=="1",persistent_volume)
 except (sqlite3.Error,OSError,ValueError):
-    st.title("MarketPilot V4.8")
+    st.title("MarketPilot V4.9.1")
     st.error("Research storage could not be opened. Check MP_DATABASE_URL, SSL, database access and requirements, or your persistent volume. No silent SQLite fallback.")
     if st.button("Retry research storage"):st.rerun()
     st.stop()
@@ -266,7 +283,7 @@ with st.sidebar:
         st.caption("Contains research history and saved reports, not stored Zerodha credentials. Keep the app and backup private.")
     st.caption("NSE 500 + BSE 500 only. No order placement.")
 
-st.title("MarketPilot V4.8 · Research Master Report")
+st.title("MarketPilot V4.9.1 · Research Master Report")
 st.caption("NSE 500 + BSE 500 • one-click technical, fundamental, news, sector and consistency analysis")
 controls,stop_control=st.columns([3,1])
 can_generate=bool(api_key and api_secret and encrypted_ready and (request_token or access))

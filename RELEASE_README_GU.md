@@ -1,5 +1,5 @@
-# MarketPilot V4.8 — Forward Outcome Monitoring & Adaptive Weightage
+# MarketPilot V4.9.1 — Research Quality & Speed
+**પ્રથમ [V491_QUALITY_SPEED_GU.md](V491_QUALITY_SPEED_GU.md) વાંચો.** મૂળ વાસ્તવિક audit માટે [V49_RESEARCH_AUDIT_GU.md](V49_RESEARCH_AUDIT_GU.md) જુઓ. અગાઉના V4.8ના actual live outcome safeguards ચાલુ છે. V4.9માં revised research coverage, partial ranking, legacy audit અને forward research cohort છે.
 
-**પ્રથમ [V48_FORWARD_MONITORING_GU.md](V48_FORWARD_MONITORING_GU.md) વાંચો.** V4.8ના validated adaptive weightage નિયમો અગાઉની guidesના calibration defaultsને supersede કરે છે. V4.7 research માટે [V47_RESEARCH_QUALITY_GU.md](V47_RESEARCH_QUALITY_GU.md).
-
-પ્રથમ V46_REPORT_FIRST_GU.md વાંચો. V4.5 storage અને અગાઉના mode-specific research setup માટે જૂની guides સામેલ છે. GitHubમાં બધા source files replace કરો; Secrets, private DB અને હાલની BSE list સાચવો. કોઈ trade order મૂકાતો નથી.
+અલગથી આપવામાં આવેલી Actual Research Audit JSON fileમાં V4.8 Streamlit PostgreSQL backup અને 31-12-2026 market-hours reportના aggregate checks છે. Raw database/credentials સામેલ નથી. 
+GitHubમાં application source files update કરો; Secrets, private PostgreSQL, BSE CSV અને user-provided config યથાવત્ રાખો. કોઈ trade order મૂકાતો નથી. `python verify_release.py` અને `python -m unittest discover -s tests -q`.

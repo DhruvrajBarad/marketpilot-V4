@@ -7,7 +7,7 @@ from mp_v4_session import session_for
 from itertools import zip_longest
 from zoneinfo import ZoneInfo
 import pandas as pd
-from universe500 import read_members
+from universe500 import read_members,read_constituent_metadata,ConstituentMembers
 from mp_v4_trade_report import build_shortlist, historical_shortlist
 
 IST=ZoneInfo("Asia/Kolkata")
@@ -29,7 +29,7 @@ def normalized_members(exchange, raw):
     return values
 
 def read_bse_csv(data):
-    try: return normalized_members("BSE",read_members(data))
+    try: return ConstituentMembers(normalized_members("BSE",read_members(data)),read_constituent_metadata(data,"BSE"))
     except SetupError: raise
     except Exception as exc: raise SetupError("BSE 500 CSV requires Symbol, Scrip Code or Security Code and a complete constituent list.") from exc
 
@@ -38,7 +38,7 @@ class Universe:
     mapped: pd.DataFrame
     inventory: pd.DataFrame
 
-def build_universe(master,nse_members,bse_members):
+def build_universe(master,nse_members,bse_members,nse_metadata=None,bse_metadata=None,aliases=None):
     """Match one official constituent to one unique EQ token, retaining missing/ambiguous rows."""
     needed={"exchange","tradingsymbol","instrument_token"}
     if master is None or not needed.issubset(master.columns):
@@ -53,10 +53,28 @@ def build_universe(master,nse_members,bse_members):
     if "instrument_type" in m: m=m.loc[m.instrument_type.astype(str).str.upper().eq("EQ")]
     if "segment" in m: m=m.loc[~m.segment.astype(str).str.upper().eq("INDICES")]
     m=m.drop_duplicates(["exchange","tradingsymbol","instrument_token"]).reset_index(drop=True)
-    lookup={}
+    nse_metadata=nse_metadata or {};bse_metadata=bse_metadata or {};aliases=aliases or {}
+    import re
+    def verified_isin(value):
+        v=str(value).strip().upper() if value is not None else ""
+        return v if re.fullmatch(r"[A-Z]{2}[A-Z0-9]{9}[0-9]",v) else ""
+    by_isin={verified_isin(v.get("isin")):v for v in nse_metadata.values() if verified_isin(v.get("isin"))}
+    lookup={};master_isins={};conflicts=set()
     for row in m.to_dict("records"):
         exchange=row["exchange"]
         if exchange not in members: continue
+        raw_isin=verified_isin(row.get("isin"))
+        meta=nse_metadata.get(row["tradingsymbol"],{}) if exchange=="NSE" else (bse_metadata.get(str(row.get("exchange_token") or "").removesuffix(".0")) or bse_metadata.get(row["tradingsymbol"]) or by_isin.get(raw_isin,{}))
+        expected_isin=verified_isin(meta.get("isin"))
+        if raw_isin and expected_isin and raw_isin!=expected_isin:
+            conflicts.add(int(row["instrument_token"]))
+            meta={}
+        if meta:
+            if expected_isin and not raw_isin:row["isin"]=expected_isin
+            row["official_sector"]=meta.get("sector");row["official_company_name"]=meta.get("shortName");row["classification_source"]=meta.get("classification_source")
+        # For symbol renames, only a real ISIN in the actual broker master is
+        # accepted; never use an inferred/enriched ISIN as proof of an alias.
+        if raw_isin:master_isins.setdefault((exchange,raw_isin),{})[int(row["instrument_token"])]=row
         keys={row["tradingsymbol"]}
         if exchange=="BSE" and row.get("exchange_token") is not None:
             keys.add(str(row["exchange_token"]).strip().upper().removesuffix(".0"))
@@ -65,10 +83,21 @@ def build_universe(master,nse_members,bse_members):
     for exchange,values in members.items():
         for code in values:
             candidates=lookup.get((exchange,code),{})
+            constituent=(nse_metadata if exchange=="NSE" else bse_metadata).get(code,{})
+            wanted_isin=verified_isin(constituent.get("isin"))
+            mismatch=any(t in conflicts or (wanted_isin and verified_isin(r.get("isin")) and wanted_isin!=verified_isin(r.get("isin"))) for t,r in candidates.items())
+            if mismatch:candidates={}
+            explicit=aliases.get(exchange+":"+code)
+            if not candidates and wanted_isin:
+                candidates={t:r for t,r in master_isins.get((exchange,wanted_isin),{}).items() if t not in conflicts}
+            if not candidates and not mismatch and isinstance(explicit,str) and explicit.startswith(exchange+":"):
+                candidates={t:r for t,r in lookup.get((exchange,explicit.split(":",1)[1]),{}).items() if t not in conflicts and (not wanted_isin or not verified_isin(r.get("isin")) or wanted_isin==verified_isin(r.get("isin")))}
             entry={"Exchange":exchange,"Constituent":code,"Symbol":code,"Token":None,
-                   "Mapping Status":"MAPPING_ERROR: NOT FOUND"}
+                   "Mapping Status":"MAPPING_ERROR: ISIN CONFLICT" if mismatch else "MAPPING_ERROR: NOT FOUND"}
             if len(candidates)==1:
                 token,row=next(iter(candidates.items()))
+                if constituent and wanted_isin and verified_isin(row.get("isin"))==wanted_isin:
+                    row={**row,"official_sector":constituent.get("sector") or row.get("official_sector"),"official_company_name":constituent.get("shortName") or row.get("official_company_name"),"classification_source":constituent.get("classification_source") or row.get("classification_source")}
                 entry.update(Symbol=row["tradingsymbol"],Token=token,**{"Mapping Status":"MAPPED"})
                 selected.setdefault(token,[]).append((entry,row))
             elif candidates: entry["Mapping Status"]="MAPPING_ERROR: AMBIGUOUS"
@@ -84,7 +113,7 @@ def build_universe(master,nse_members,bse_members):
     # Alternate exchanges so initial history and research work progresses on both.
     by_exchange=[[r for r in mapped if r["exchange"]==ex] for ex in ("NSE","BSE")]
     interleaved=[r for pair in zip_longest(*by_exchange) for r in pair if r is not None]
-    frame=pd.DataFrame(interleaved,columns=m.columns)
+    frame=pd.DataFrame(interleaved) if interleaved else m.iloc[:0].copy()
     return Universe(frame,inventory)
 
 def full_report(inventory,scored,mode=None,post=False):
@@ -133,12 +162,28 @@ def full_report(inventory,scored,mode=None,post=False):
         result["Report Type"]="LIVE"
     result.loc[~live,"LTP"]=pd.NA
     stable=result.get("Research Engine",pd.Series("",index=result.index)).isin(["V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH"])
-    result.loc[(~live & ~stable) | ~result["Analysis Status"].eq("COMPLETE"),"Rank"]=pd.NA
+    result.loc[(~live & ~stable) | ~(result["Analysis Status"].eq("COMPLETE") | (result["Analysis Status"].eq("PARTIAL RESEARCH") & result.get("Rank Status",pd.Series("",index=result.index)).eq("PARTIAL / RESEARCH ONLY"))),"Rank"]=pd.NA
     incomplete=result["Rank"].isna()
     result.loc[incomplete,"Common Score /100"]=pd.NA
+    if "Rank Score /100" in result:result.loc[incomplete,"Rank Score /100"]=pd.NA
+    if "Rank Status" in result:result.loc[incomplete,"Rank Status"]="UNRANKED"
     if "Recommendation" not in result: result["Recommendation"]="DATA INCOMPLETE"
     result.loc[incomplete,"Recommendation"]="DATA INCOMPLETE"
     result.loc[result.Token.isna(),"History Status"]="MAPPING_ERROR"
+    if "Missing Parameters" not in result:result["Missing Parameters"]=""
+    result.loc[result.Token.isna(),"Missing Parameters"]="Instrument mapping unavailable — verify official symbol/ISIN and Zerodha master"
+    no_candle=result.Token.notna() & result["Technical /10"].isna()
+    result.loc[no_candle,"Missing Parameters"]="Technical: valid completed candle/history unavailable; "+result.loc[no_candle,"Missing Parameters"].fillna("").astype(str)
+    waiting=result["Analysis Status"].eq("WAITING FIRST COMPLETED 15m")
+    if "Calculation Detail" in result:
+        result.loc[waiting,"Missing Parameters"]=result.loc[waiting,"Calculation Detail"].fillna("")
+    # Even before the first completed candle explain which other factors are
+    # pending/unavailable. Mapping errors cannot be evaluated at all.
+    for part in ("Fundamental","News","Sector"):
+        col=part+" Status"
+        if col not in result:result[col]="PENDING"
+        pending=no_candle & ~result[col].eq("READY")
+        result.loc[pending,"Missing Parameters"]=result.loc[pending,"Missing Parameters"].fillna("")+"; "+part+": "+result.loc[pending,col].fillna("PENDING").astype(str)
     result=result.sort_values(["Rank","Exchange","Constituent"],na_position="last",kind="stable").reset_index(drop=True)
     # V3 is an internal gate; this edition exports just the V4 report.
     return result.drop(columns=["V3 Integrated /100","V3 Coverage %","V3 Signal"],errors="ignore")
@@ -206,7 +251,9 @@ class OneClickReport:
             try:
                 from mp_v48_calibration import capture_frame
                 if not run.stop_event.is_set():
-                    capture_frame(run,frame,run.now());run.calibration_capture_error=None
+                    capture_frame(run,frame,run.now())
+                    if hasattr(run.calibration,"capture_research"):run.calibration.capture_research(run,frame,run.now())
+                    run.calibration_capture_error=None
             except Exception as exc:run.calibration_capture_error=type(exc).__name__  # retry on next checkpoint
         if self.cache.save_report(run.api_key,run.mode,frame,shortlist):
             with self.lock:
@@ -252,11 +299,11 @@ class OneClickReport:
         if mode not in {"Swing","Intraday"}: raise SetupError("Choose Swing or Intraday.")
         with self.lock:
             # Validate both constituent universes, no silent substitute.
-            nse=normalized_members("NSE",load_nse())
-            bse,source=load_bse()
-            bse=normalized_members("BSE",bse)
+            raw_nse=load_nse();nse=normalized_members("NSE",raw_nse)
+            raw_bse,source=load_bse()
+            bse=normalized_members("BSE",raw_bse)
             master=load_master(key,access)
-            universe=build_universe(master,nse,bse)
+            universe=build_universe(master,nse,bse,getattr(raw_nse,"metadata",{}),getattr(raw_bse,"metadata",{}),aliases)
             tokens=universe.mapped.instrument_token.astype(int).tolist()
             if not tokens: raise SetupError("None of the constituent instruments matched the Zerodha master.")
             if len(tokens)>1001: raise SetupError("Unexpected universe size; check constituent mapping.")
@@ -268,6 +315,15 @@ class OneClickReport:
             same_socket=same_session and state in ACTIVE_SOCKET_STATES and set(active_tokens)==set(tokens)
             same_post=bool(post and same_session and getattr(prior,"is_post",False) and prior.session==session_for(calendar,now))
             same_symbols=bool((same_post or (not post and same_socket)) and len(prior.items)==len(tokens) and all(prior.items.get(int(r.instrument_token),{}).get("Symbol")==r.tradingsymbol and prior.items.get(int(r.instrument_token),{}).get("Exchange")==r.exchange for r in universe.mapped.itertuples()))
+            if same_symbols:
+                metadata_fields=(("isin","ISIN"),("official_sector","Official Sector"),("official_company_name","Official Name"),("classification_source","Classification Source"))
+                for r in universe.mapped.to_dict("records"):
+                    for source,field in metadata_fields:
+                        value=r.get(source)
+                        if value is not None and pd.notna(value) and str(value).strip() and str(value)!=prior.items[int(r["instrument_token"])].get(field):
+                            same_symbols=False;break
+                    if not same_symbols:break
+                same_symbols=same_symbols and prior.aliases==(aliases or {})
             if same_symbols and prior.mode==mode and not prior.stop_event.is_set():
                 if self.universe is None or not self.universe.inventory.equals(universe.inventory):
                     self.last_shortlist=None; self.snapshot_key=None; self.pending_snapshot=None

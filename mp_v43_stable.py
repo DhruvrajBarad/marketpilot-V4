@@ -82,7 +82,7 @@ def overlay(row,tech,tick,q,now,post,entry5,ready,latest,latched):
     row["LTP"]=number(tech.get("Session Close Price")) if post else p
     row["LTP Type"]="LAST CLOSE" if post else "LIVE" if p is not None else "UNAVAILABLE"
     row["Research Price"]=tech.get("Price")
-    row["Setup Status"]=("RESEARCH REFRESH PENDING" if not ready else "LATEST CANDLE PENDING / PREVIOUS RESEARCH" if not latest else "COMPLETED RESEARCH") if row.get("_rankable") else "RESEARCH PENDING"
+    row["Setup Status"]=("RESEARCH REFRESH PENDING" if not ready else "LATEST CANDLE PENDING / PREVIOUS RESEARCH" if not latest else "COMPLETED RESEARCH") if row.get("_rankable") else "PARTIAL RESEARCH / NO CONFIRMED ENTRY" if row.get("_partial_rankable") else "RESEARCH PENDING"
     row["Entry Status"]="POST MARKET WATCHLIST" if post else "WAITING FOR FRESH TICK"
     row["Risk Alert"]=latched or ""
     if row.get("Recommendation") not in {"STRONG BUY","BUY WATCH"}:
@@ -120,15 +120,15 @@ def overlay(row,tech,tick,q,now,post,entry5,ready,latest,latched):
 
 from mp_v44_events import EventMixin
 from mp_v44_calibration import default_profile
-from mp_v48_calibration import AdaptiveCalibration
+from mp_v49_history import AuditedCalibration
 
 class StableMixin(EventMixin):
     def __init__(self,*a,**kw):
         super().__init__(*a,**kw)
-        self.stable_research=True;self.plans={};self.latches={};self.entry5={};self.revision=0
-        self.news_ttl=300 if self.mode=="Intraday" else 900
+        self.stable_research=True;self.plans={};self.expiry_rows={};self.latches={};self.entry5={};self.revision=0
+        self.news_ttl=1800 if self.mode=="Intraday" else 7200
         if self.cache:self.signal_archive=SignalArchive(self.cache,self.api_key+"|v44")
-        self.calibration=AdaptiveCalibration(self.cache,self.api_key) if self.cache else None
+        self.calibration=AuditedCalibration(self.cache,self.api_key) if self.cache else None
         self.calibration_profile=self.calibration.profile(self.mode,self.now()) if self.calibration else default_profile(self.mode)
         self.calibration_state=self.calibration.status(self.mode) if self.calibration else {"status":"NO DURABLE CACHE"}
         self._init_events()
@@ -150,15 +150,15 @@ class StableMixin(EventMixin):
         # Only candle changes or meaningful research evidence can reissue a setup.
         f,n,s=(vals[p] for p in PARTS)
         key=(str(tech.get("Candle time")),f.get("Filing Published"),f.get("Statement Period"),f.get("Score"),f.get("Coverage"),f.get("Filing Facts Count"),f.get("Equity Evidence"),f.get("Statement Basis"),f.get("Earnings Quality"),n.get("Confidence"),tech.get("Medium Term Evidence"),
-             n.get("Event Risk"),n.get("Event Evidence"),n.get("Latest Publication"),n.get("Score") if token in self.urgent_alerts else None,(self.urgent_alerts.get(token,{}).get("id"),self.urgent_alerts.get(token,{}).get("pending")),s.get("Score Swing") if self.mode=="Swing" else s.get("Score"),tech.get("Sector Relative Session %"))
+             n.get("Event Risk"),n.get("Event Evidence"),n.get("Latest Publication"),n.get("Label"),n.get("Score") if token in self.urgent_alerts else None,(self.urgent_alerts.get(token,{}).get("id"),self.urgent_alerts.get(token,{}).get("pending")),s.get("Score Swing") if self.mode=="Swing" else s.get("Score"),s.get("Coverage"),s.get("Sector"),s.get("Method"),f.get("Financial Model"),f.get("Missing Parameters"),f.get("Invalid Parameters"),tech.get("Sector Relative Session %"),tuple(states.values()),self.calibration_profile.get("id"))
         old=self.plans.get(token)
         if old and old[0]==key:return
         row=score_row(tech,research,now)
-        if not row["_rankable"]:
+        if not row["_partial_rankable"]:
             if not old:self.rows[token]=row
             return
         if old and old[0][0]!=key[0]:self.latches.pop(token,None)
-        self.plans[token]=(key,tech,row);self.rows[token]=row;self.revision+=1
+        self.plans[token]=(key,tech,row);self.expiry_rows.pop(token,None);self.rows[token]=row;self.revision+=1
     def enrich_report(self,frame):
         # Keep ranking/recommendation frozen. Dynamic breadth/valuation remain diagnostics only.
         if frame.empty:return frame
@@ -204,18 +204,36 @@ class StableMixin(EventMixin):
                  "History Status":"READY" if t in history else "RETRY" if t in errors else "PENDING",
                  "Research attempted components":sum(p in re for p in PARTS),"Current Event Risk":current_risk,
                  "Analysis Status":"RESEARCH PENDING","Calculation Detail":technical_errors.get(t,errors.get(t,"")),"Recommendation":"DATA INCOMPLETE","Trade Confirmation":"DATA INCOMPLETE","_rankable":False}
+            if not tech and not post and self.mode=="Intraday" and current_session and expected is None:
+                row.update({"Analysis Status":"WAITING FIRST COMPLETED 15m","Calculation Detail":"First eligible 15m candle after "+(current_session.start+timedelta(minutes=16)).strftime("%H:%M IST")})
             if tech:
-                row.update(plan[2] if plan else partial.get(t,{}))
+                frozen=plan[2] if plan else partial.get(t,{})
+                # Recalculate only when a component changes readiness/expiry, not on every tick.
+                if plan and any(frozen.get(p.title()+" Status")!=state for p,state in states.items()):
+                    adjusted=re
+                    if self.mode=="Intraday" and tech.get("_sector_adjustment") is not None and "sector" in re:
+                        e=re["sector"];v=e.get("value") or {};base=number(v.get("Score"))
+                        if base is not None:adjusted={**re,"sector":{**e,"value":{**v,"Score":round(.6*base+.4*tech["_sector_adjustment"],2)}}}
+                    # Report refreshes can repeat many times while a feed is
+                    # expired. Recompute once for this evidence/readiness change.
+                    expiry_key=(id(plan),tuple(states.values()),tuple(id(re.get(p)) for p in PARTS))
+                    with self.lock:cached=self.expiry_rows.get(t)
+                    if cached and cached[0]==expiry_key:frozen=cached[1]
+                    else:
+                        frozen=score_row(tech,adjusted,now)
+                        with self.lock:
+                            if self.plans.get(t) is plan:self.expiry_rows[t]=(expiry_key,frozen)
+                row.update(frozen)
                 row.update({c:tech.get(c) for c in FIELDS if c not in {"Event Risk","Event Evidence"}})
                 row.update({"Last Candle Time":tech.get("Candle time"),"Analyzed At IST":tech.get("Analyzed At IST"),
-                            "Analysis Status":"COMPLETE" if plan else "TECHNICAL READY / RESEARCH PENDING"})
+                            "Analysis Status":"COMPLETE" if row.get("_rankable") else "PARTIAL RESEARCH" if row.get("_partial_rankable") else "TECHNICAL READY / RESEARCH PENDING"})
             row.update({p.title()+" Status":state for p,state in states.items()})
-            if plan and not all(v=="READY" for v in states.values()):row["Research Status"]="REFRESH PENDING / PREVIOUS RESEARCH"
-            if item["Exchange"]+":"+item["Symbol"] in holdings and number(row.get("Common Score /100")) is not None and (row["Common Score /100"]<30 or (number(row.get("Technical /10")) is not None and row["Technical /10"]<3 and number(row.get("Fundamental /10")) is not None and row["Fundamental /10"]<4)):
+            if plan and not all(v=="READY" for v in states.values()):row["Research Status"]="PARTIAL / REFRESH PENDING"
+            if row.get("_rankable") and item["Exchange"]+":"+item["Symbol"] in holdings and number(row.get("Common Score /100")) is not None and (row["Common Score /100"]<30 or (number(row.get("Technical /10")) is not None and row["Technical /10"]<3 and number(row.get("Fundamental /10")) is not None and row["Fundamental /10"]<4)):
                 row["Recommendation"]="EXIT REVIEW"
             latest=bool(tech and session and (pd.Timestamp(tech["Candle time"]).date()==session.day if self.mode=="Swing" or post else expected is not None and pd.Timestamp(tech["Candle time"])==expected))
             if plan and not latest and (post or self.mode=="Swing" or pd.Timestamp(tech["Candle time"]).date()!=now.date()):
-                row.update({"_rankable":False,"Analysis Status":"LATEST SESSION PENDING","Recommendation":"DATA INCOMPLETE"})
+                row.update({"_rankable":False,"_partial_rankable":False,"Rank Status":"UNRANKED","Rank Score /100":None,"Analysis Status":"LATEST SESSION PENDING","Recommendation":"DATA INCOMPLETE"})
             e5=entry5.get(t,("UNAVAILABLE",None));expected5=expected_bar(current_session,now,5)
             e5trend=e5[0] if e5[1]==expected5 and expected5 is not None else "UNAVAILABLE"
             if not post and self.mode=="Intraday":row["5m Entry Trend"]=e5trend
@@ -228,13 +246,13 @@ class StableMixin(EventMixin):
             output.append(row)
         frame=pd.DataFrame(output)
         if frame.empty:return frame
-        for c in ("Common Score /100","Technical /10","V3 Integrated /100","Data Coverage %"):
+        for c in ("Common Score /100","Technical /10","V3 Integrated /100","Data Coverage %","Rank Score /100","_partial_rankable"):
             if c not in frame:frame[c]=np.nan
-        frame=frame.sort_values(["_rankable","Common Score /100","Technical /10","Exchange","Symbol"],ascending=[False,False,False,True,True],na_position="last").reset_index(drop=True)
+        frame=frame.sort_values(["Rank Score /100","Data Coverage %","Common Score /100","Technical /10","Exchange","Symbol"],ascending=[False,False,False,False,True,True],na_position="last").reset_index(drop=True)
         frame.insert(0,"Rank",pd.Series(pd.NA,index=frame.index,dtype="Int64"))
-        valid=frame["_rankable"].fillna(False)&frame["Common Score /100"].notna()
+        valid=(frame["_partial_rankable"].eq(True)|frame["_rankable"].eq(True))&frame["Rank Score /100"].notna()
         frame.loc[valid,"Rank"]=range(1,int(valid.sum())+1)
-        return self.enrich_report(frame.drop(columns=["_rankable"]))
+        return self.enrich_report(frame.drop(columns=["_rankable","_partial_rankable"]))
 
 class StableLiveRun(StableMixin,AutoAnalysisRun):
     def _active(self):

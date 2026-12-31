@@ -27,7 +27,7 @@ from mp_v4_evidence import provider_dates
 from mp_v4_freshness import evaluate_tick, candle_matches_fresh_trade
 from mp_v4_oneclick import OneClickReport, build_universe, full_report
 from mp_v4_auto_analysis import AutoAnalysisController, AutoAnalysisRun
-from mp_v4_analysis_core import integrated_score_v3, master_score_v4
+from mp_v4_analysis_core import integrated_score_v3, master_score_v4, sector_index_for
 from mp_v4_trade_report import levels, build_shortlist, historical_shortlist, make_excel
 from mp_v4_session import TradingCalendar
 from mp_v4_disk_cache import DiskCache
@@ -51,4 +51,5 @@ from mp_v47_research import medium_term, evidence_review
 from mp_v47_cache import warm_intraday, read, save
 from mp_v47_provider import ProviderGuard
 from mp_v48_calibration import AdaptiveCalibration, evaluate_live, outcome, capture_frame
+from mp_v49_history import AuditedCalibration, validate_observation, shadow_outcome, validate_shadow_record
 print("Helper imports: OK")

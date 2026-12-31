@@ -1,3 +1,7 @@
+# V4.9.1 update
+
+નવા version માટે પહેલા [V491_QUALITY_SPEED_GU.md](V491_QUALITY_SPEED_GU.md) જુઓ. મૂળ audit: [V49_RESEARCH_AUDIT_GU.md](V49_RESEARCH_AUDIT_GU.md). અગાઉની V4.8 અને મૂળ setup સૂચનાઓ નીચે જાળવેલી છે.
+
 # MarketPilot V4.8 — Forward Outcome Monitoring & Adaptive Weightage
 
 **પ્રથમ [V48_FORWARD_MONITORING_GU.md](V48_FORWARD_MONITORING_GU.md) વાંચો.** V4.8ના validated adaptive weightage નિયમો અગાઉની guidesના calibration defaultsને supersede કરે છે. V4.7 research માટે [V47_RESEARCH_QUALITY_GU.md](V47_RESEARCH_QUALITY_GU.md).

@@ -135,7 +135,9 @@ def _eligible(row,run,tick,now,plan,research):
             "profile":str(frozen.get("Calibration Profile","BASELINE")),
             "evidence":{"capture_version":VERSION,"source":"ACTUALLY OBSERVED LIVE REPORT",
                         "research_scored_at":str(frozen.get("Research scored at")),"technical_candle":str(tech.get("Candle time")),
-                        "filing_published":str(frozen.get("Filing Published")),"news_publication":str(frozen.get("News latest publication"))}}
+                        "filing_published":str(frozen.get("Filing Published")),"news_publication":str(frozen.get("News latest publication")),
+                        "quality_rules":"V49-AUDIT-1","quality_gate":True,"quality_review":row.get("Research Review"),
+                        "exchange_tick":str(tick.get("exchange_timestamp")),"last_trade":str(tick.get("last_trade_time")),"receive_time":str(tick.get("received_at"))}}
 
 def capture_frame(run,frame,now):
     """Called only from existing checkpoint, no additional report builds."""
@@ -349,18 +351,25 @@ class AdaptiveCalibration(Calibration):
         self._next_review=now+timedelta(seconds=60)
         if not hasattr(run.open,"session"):return
         post=bool(getattr(run,"is_post",False));active=run.open(now)
+        scopes=self.observation_scopes() if hasattr(self,"observation_scopes") and post and not active and warmed else (self.scope,self.confirmed_scope)
+        marks=",".join("?" for _ in scopes)
         with self._db() as db:
-            pending=db.execute("SELECT mode,identity,MIN(day) FROM v44_calibration WHERE scope IN (?,?) AND outcome IS NULL AND day<=? AND day>=? GROUP BY mode,identity ORDER BY mode,identity",(self.scope,self.confirmed_scope,str(now.date()),str(now.date()-timedelta(days=730)))).fetchall()
+            pending=db.execute(f"SELECT scope,mode,identity,MIN(day) FROM v44_calibration WHERE scope IN ({marks}) AND outcome IS NULL AND day<=? AND day>=? GROUP BY scope,mode,identity ORDER BY mode,identity",(*scopes,str(now.date()),str(now.date()-timedelta(days=730)))).fetchall()
         due=[];maturity={}
-        for mode,identity,day in pending:
-            # Earliest observation per identity: no requests for a future label.
-            key=(mode,day)
+        post_scopes={v for (phase,grade),v in getattr(self,"shadow_scopes",{}).items() if phase=="POST MARKET"}
+        for cohort,mode,identity,day in pending:
+            key=(cohort,mode,day)
             if key not in maturity:
                 d=pd.Timestamp(day).date();session=run.open.session(d)
-                _,end=expected_window({"observed":session.start.isoformat()},run.open,mode) if session else (None,None)
+                if cohort in post_scopes:
+                    from mp_v49_history import shadow_window,WINDOW_RULE
+                    # Earliest possible maturity; resolver checks each actual
+                    # observation time/rule before touching its outcome.
+                    _,end=shadow_window({"observed":pd.Timestamp(day,tz="Asia/Kolkata").isoformat(),"phase":"POST MARKET","window_rule":WINDOW_RULE},run.open,mode)
+                else:_,end=expected_window({"observed":session.start.isoformat()},run.open,mode) if session else (None,None)
                 maturity[key]=bool(end is not None and pd.Timestamp(now)>=end+pd.Timedelta(minutes=2))
             if maturity[key]:due.append((mode,identity))
-        pending=due
+        pending=list(dict.fromkeys(due))
         lookup={it["Exchange"]+":"+it["Symbol"]:t for t,it in run.items.items()}
         # Select due identities with warmed data; round-robin retry rather
         # than one-shot claims or rescanning every listing every refresh.

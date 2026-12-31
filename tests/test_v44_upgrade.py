@@ -26,7 +26,8 @@ class UpgradeTests(TestCase):
             immediate=r.report().query("Token==1").iloc[0]
             self.assertEqual(immediate["Recommendation"],"HOLD — NEWS REVIEW")
             self.assertEqual(immediate["Entry Status"],"NEWS RISK REVIEW / BLOCKED")
-            self.assertEqual(immediate["Common Score /100"],before["Common Score /100"])
+            self.assertEqual(immediate["Rank Status"],"PARTIAL / RESEARCH ONLY")
+            self.assertLess(immediate["Rank Score /100"],before["Rank Score /100"])
             self.assertFalse(r._register_urgent(1,event(),NOW,True))
             self.assertEqual(r.alert_table().iloc[0]["Both entries"],"BLOCKED — NEWS REVIEW")
             self.assertEqual(r._select_research(NOW,r.manager.ticks),(1,"news"))

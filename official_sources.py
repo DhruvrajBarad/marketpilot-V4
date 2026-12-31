@@ -4,7 +4,7 @@ from urllib.parse import urlparse
 from datetime import datetime
 import pandas as pd
 import requests
-from universe500 import read_members
+from universe500 import read_members,read_constituent_metadata,ConstituentMembers
 
 def official_download(url, domains):
     parsed = urlparse(url)
@@ -17,10 +17,11 @@ def official_download(url, domains):
     return r.content
 
 def bse_members(url):
-    members = list(dict.fromkeys(read_members(official_download(url, ("bseindia.com","bseindices.com","raw.githubusercontent.com")))))
+    content=official_download(url, ("bseindia.com","bseindices.com","raw.githubusercontent.com"))
+    members = list(dict.fromkeys(read_members(content)))
     if not 500 <= len(members) <= 501:
         raise ValueError(f"Expected 500–501 distinct BSE constituents; received {len(members)}")
-    return members
+    return ConstituentMembers(members,read_constituent_metadata(content,"BSE"))
 
 def parse_calendar(data):
     df = pd.read_csv(io.BytesIO(data), dtype=str).fillna("")
@@ -86,8 +87,8 @@ def cached_bse_members(url, cache_path):
         record = json.loads(path.read_text())
         if record.get("url") != url or not 500 <= len(set(record["members"])) <= 501:
             raise ValueError("No valid cached constituent snapshot for configured URL")
-        return record["members"], "CACHED snapshot downloaded " + record["downloaded_at"]
-    record = {"url":url,"members":members,"downloaded_at":datetime.now(timezone.utc).isoformat()}
+        return ConstituentMembers(record["members"],record.get("metadata",{})), "CACHED snapshot downloaded " + record["downloaded_at"]
+    record = {"url":url,"members":members,"metadata":getattr(members,"metadata",{}),"downloaded_at":datetime.now(timezone.utc).isoformat()}
     try:
         path.parent.mkdir(parents=True,exist_ok=True)
         temp = path.with_suffix(".tmp")

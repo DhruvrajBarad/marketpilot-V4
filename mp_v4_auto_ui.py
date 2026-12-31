@@ -4,12 +4,12 @@ import pandas as pd
 import streamlit as st
 from mp_v4_trade_report import make_excel, SHORTLIST_COLUMNS, historical_shortlist
 
-PRIMARY=["Rank","Exchange","Symbol","LTP","Recommendation","Common Score /100",
+PRIMARY=["Rank","Exchange","Symbol","LTP","Recommendation","Rank Score /100","Common Score /100","Rank Status",
          "Entry Status","Risk Alert","Research Review","Technical /10","Fundamental /10","News /10","Sector /10",
-         "Data Coverage %","Data Confidence /100","Feed Status","Trade Age (s)","Data Source","Last Candle Time","Analysis Status"]
+         "Data Coverage %","Missing Parameters","Data Confidence /100","Feed Status","Trade Age (s)","Data Source","Last Candle Time","Analysis Status"]
 SHORT_VIEW=["Exchange","Symbol","LTP","Recommendation","Buy Price","Target Price 1","Target Price 2",
             "Stop Loss 1","Stop Loss 2","Entry Status","Risk Alert","LTP Type","V4 Score /100","Trade Confirmation"]
-DIAGNOSTICS=["Statement Basis","Earnings Quality","Annual EPS Growth Variability %","Medium Term Evidence","Momentum 6-1M %","Momentum 12-1M %","Relative Momentum 6-1M %","Relative Momentum 12-1M %","Annualized Volatility 60D %","Max Drawdown 126D %","News Alert","News Alert Evidence","News Alert Source","News Published IST","News Detected IST","News Review Until","News Alert State","Previous Recommendation","Calibration Profile","Calibration Weightage","Calibration Status","Research Status","Calculation Detail","Research Engine","Research scored at","Research Price","5m Entry Trend","Long Trend","EMA200","52W High","52W Low","52W High Distance %","Trailing Reference","Opening Gap %","Sector Relative Session %","Sector Peer Coverage","Current Event Risk","Institutional Holding %","Exchange","Constituent","Symbol","Token","Mapping Status","LTP","Last received LTP",
+DIAGNOSTICS=["Sector Coverage %","Classification Source","Profit Margin Basis","Free Cash Flow Basis","Recovered financial metrics","Points breakdown","Fundamental missing metrics","Fundamental invalid metrics","Statement Basis","Earnings Quality","Annual EPS Growth Variability %","Medium Term Evidence","Momentum 6-1M %","Momentum 12-1M %","Relative Momentum 6-1M %","Relative Momentum 12-1M %","Annualized Volatility 60D %","Max Drawdown 126D %","News Alert","News Alert Evidence","News Alert Source","News Published IST","News Detected IST","News Review Until","News Alert State","Previous Recommendation","Calibration Profile","Calibration Weightage","Calibration Status","Research Status","Calculation Detail","Research Engine","Research scored at","Research Price","5m Entry Trend","Long Trend","EMA200","52W High","52W Low","52W High Distance %","Trailing Reference","Opening Gap %","Sector Relative Session %","Sector Peer Coverage","Current Event Risk","Institutional Holding %","Exchange","Constituent","Symbol","Token","Mapping Status","LTP","Last received LTP",
              "Last Tick Time","Receive Time","Last Trade Time","Last Candle Time","Tick Age (s)",
              "Receive Age (s)","Trade Age (s)","Analysis trade age (s)","Candle start age (s)","Analyzed At IST",
              "Feed Status","History Status","Analysis Status","Research attempted components",
@@ -53,7 +53,7 @@ def render_master_report(service,api_key,access,mode):
         st.info(f"{mode} selected. Click Generate V4 Report to switch from {current.mode}. Previous mode's results are hidden.")
         return
     timeframe="Completed daily + weekly candles" if mode=="Swing" else "Completed 15m + hourly / daily trend; 5m entry confirmation"
-    st.caption(f"V4.8 · {mode} report · {timeframe}")
+    st.caption(f"V4.9.1 · {mode} report · {timeframe}")
     a,b,c=st.columns([1,2,1])
     exchange=a.selectbox("Exchange",["Both","NSE","BSE"],key="mp_report_exchange")
     search=b.text_input("Search symbol or constituent code",key="mp_report_search").strip().upper()
@@ -72,7 +72,13 @@ def render_master_report(service,api_key,access,mode):
         st.info(f"{market} · POST MARKET · {session.day if session else 'session unavailable'} · completed Zerodha candles only · no WebSocket")
         if session: st.caption(f"Session end: {session.end.isoformat()} · {session.source}. Technical data date is separate from latest fundamental/news retrieval time. The post-market history worker allows a 2-minute provider-finalization window after session close.")
         else: st.warning("Completed trading session could not be determined.")
-    else: st.caption(f"LIVE quotes · refresh {30 if mode=='Swing' else 5}s · valid trade, exchange and receive timestamps ≤60s. Research scores use completed candles only.")
+    else:
+        st.caption(f"LIVE quotes · refresh {30 if mode=='Swing' else 5}s · valid trade, exchange and receive timestamps ≤60s. Research scores use completed candles only.")
+        if mode=="Intraday" and hasattr(run.open,"session"):
+            from datetime import timedelta
+            session=run.open.session(run.now().date())
+            if session and run.now()<session.start+timedelta(minutes=16):
+                st.info("Live prices are updating. First complete 15-minute research candle is eligible at "+(session.start+timedelta(minutes=16)).strftime("%H:%M IST")+". No previous-day candle is substituted.")
     shortlist=service.shortlist(api_key,access,mode,frame,run,holdings)
     status,_,_,_=service.manager.snapshot()
     mapped=frame["Mapping Status"].eq("MAPPED")
@@ -86,7 +92,7 @@ def render_master_report(service,api_key,access,mode):
     a.metric("Index constituents",f"{expected:,}")
     b.metric("Mapped",f"{mapped_count:,}")
     c.metric("Completed session prices" if post else "Fresh trades",f"{int(frame['Feed Status'].eq('HISTORICAL').sum() if post else fresh.sum()):,}")
-    d.metric("Fully ranked",f"{int(ranked.sum()):,}")
+    d.metric("Ranked (incl. partial)",f"{int(ranked.sum()):,}")
     counts={ex:int(frame.Exchange.eq(ex).sum()) for ex in ("NSE","BSE")}
     st.caption(f"WebSocket: {'OFF (market closed)' if post else status} · NSE {counts['NSE']} + BSE {counts['BSE']} · Technical ready: {int(technical.sum())} · Research attempted: {int(research.sum())}/{mapped_count}")
     st.progress(float(research.sum())/max(1,mapped_count),text="Research coverage (attempted, not guaranteed available)")
@@ -107,6 +113,7 @@ def render_master_report(service,api_key,access,mode):
     st.caption("Zerodha prices/candles only · external fundamental/news research included in V4 score · fresh trades required for live entry.")
     detailed=st.checkbox("Show full report columns",value=False,key="mp_v46_full_columns")
     master_cols=list(dict.fromkeys(PRIMARY+DIAGNOSTICS+["Setup Status","Trade Confirmation","Entry","Target 1","Target 2","Stop Loss 1","Stop Loss 2","Risk Reward"])) if detailed else PRIMARY
+    st.caption("Rank Score = actual earned weighted points; V4 Score = score normalized over available evidence. Partial ranks are research-only and never enter the buy shortlist.")
     st.subheader(f"V4 Master Report — {mode} · {'POST MARKET' if post else 'LIVE'}")
     st.dataframe(shown.reindex(columns=master_cols),use_container_width=True,hide_index=True,height=540,
         column_config={"LTP":st.column_config.NumberColumn("Last session close" if post else "Live LTP",format="₹ %.2f"),
@@ -134,6 +141,8 @@ def render_master_report(service,api_key,access,mode):
         state=getattr(run,"calibration_state",{}) or {};monitor=state.get("monitor") or {}
         if state:
             st.caption(f"Forward monitoring ({mode}, last post-market review) · {state.get('status','COLLECTING OBSERVATIONS')} · profile: {getattr(run,'calibration_profile',{}).get('id','BASELINE')} · candidates recorded: {monitor.get('captured',0)} · confirmed setups resolved: {monitor.get('confirmed_resolved',0)} / {monitor.get('actual_confirmed',0)} · confirmed pending: {monitor.get('confirmed_pending',0)} · no entry: {monitor.get('confirmed_no_entry',0)} · excluded: {monitor.get('confirmed_excluded',0)}")
+            audit=state.get("history_audit") or {}
+            if audit:st.caption(f"History quality audit · legacy rows {audit.get('legacy',0)} · compatible copied {audit.get('migrated',0)} · invalid current rows excluded {audit.get('invalid_current',0)} · research observations {audit.get('shadow',0)} · research results resolved {audit.get('shadow_resolved',0)} · invalid research records excluded {audit.get('shadow_invalid',0)}. Research-only cohorts never train live target/stop calibration.")
             weights=getattr(run,"calibration_profile",{}).get("weights",{})
             if weights:st.caption("Active weightage: "+" · ".join(f"{k} {v}%" for k,v in weights.items()))
             if getattr(run,"calibration_capture_error",None) or getattr(run,"calibration_review_error",None):

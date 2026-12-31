@@ -93,13 +93,15 @@ class StableTests(unittest.TestCase):
         self.assertEqual(r.report().query("Token==1").iloc[0]["Entry Status"],"WAITING FOR 5m CONFIRMATION")
         r.entry5[1]=("BULLISH",expected_bar(CAL.session(NOW.date()),NOW,5))
         self.assertEqual(r.report().query("Token==1").iloc[0]["Entry Status"],"LIVE ENTRY CONFIRMED")
-    def test_risk_update_preserves_pending_plan(self):
+    def test_expired_research_becomes_partial(self):
         r=seeded();r.manager.ticks[1]=liquid_tick()
         r.research[1]["news"]["expires"]=NOW
         r._publish(1,NOW)
         row=r.report().query("Token==1").iloc[0]
-        self.assertEqual(row["Recommendation"],"STRONG BUY")
-        self.assertEqual(row["Entry Status"],"RESEARCH REFRESH PENDING")
+        self.assertEqual(row["Recommendation"],"AVOID – DATA INCOMPLETE")
+        self.assertEqual(row["Rank Status"],"PARTIAL / RESEARCH ONLY")
+        self.assertTrue(pd.notna(row.Rank))
+        self.assertEqual(row["Entry Status"],"NO BUY SETUP")
     def test_actual_swing_analysis_does_not_recompute_on_tick(self):
         r=make_run();r.history[1]={"day":NOW.date(),"daily":daily(NOW,260),"intraday":pd.DataFrame(),"factors":{"Relative Momentum 6M %":5}}
         r.research[1]=ready()

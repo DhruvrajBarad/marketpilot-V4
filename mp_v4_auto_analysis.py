@@ -17,12 +17,12 @@ from mp_v41_filings import company_id, rows_for, financial_record, event_assessm
 from mp_v41_signal_validation import SignalArchive, MIN_SAMPLE
 from mp_v42_exchange import ExchangeSources
 from mp_v47_research import medium_term, evidence_review
-from mp_v47_cache import warm_intraday, read as read_factor, save as save_factor, event_allows
+from mp_v47_cache import warm_intraday, read as read_factor, save as save_factor, event_allows, prefetch_fundamental, decode_factor, key as factor_key
 
 IST = ZoneInfo("Asia/Kolkata")
 OHLCV = ["Open","High","Low","Close","Volume"]
 PARTS = ("fundamental","news","sector")
-TTL = {"fundamental":21600,"news":900,"sector":3600}
+TTL = {"fundamental":86400,"news":1800,"sector":3600}
 RETRY = 300
 PENDING_FUND = {"Available":False,"Score":None,"Coverage":0}
 PENDING_NEWS = {"Available":False,"Score":None,"Confidence":0,"Label":"PENDING"}
@@ -69,10 +69,21 @@ def research_at(research,now):
     values={}; states={}
     for part,default in zip(PARTS,(PENDING_FUND,PENDING_NEWS,PENDING_SECTOR)):
         entry=research.get(part)
-        valid=bool(entry and entry.get("value") is not None and now<entry["expires"])
-        values[part]=entry["value"] if valid else default
-        states[part]="READY" if valid and entry["value"].get("Available") and entry["value"].get("Score") is not None else ("UNAVAILABLE" if entry else "PENDING")
-        if entry and now>=entry["expires"]: states[part]="REFRESH PENDING"
+        # Invalid/future-dated cached entries never contribute to a score.
+        try:
+            value=entry.get("value") if entry else None
+            expires=entry.get("expires") if entry else None
+            retrieved=entry.get("retrieved") if entry else None
+            expired=bool(entry and expires is not None and now>=expires)
+            valid=bool(isinstance(value,dict) and expires is not None and now<expires and (retrieved is None or retrieved<=now))
+            score=number(value.get("Score")) if valid else None
+            coverage=number(value.get("Coverage")) if valid else None
+            ready=bool(valid and value.get("Available") and score is not None and 0<=score<=10 and (part!="fundamental" or coverage is not None and 0<coverage<=100)
+                       and (part!="sector" or "Coverage" not in value or coverage is not None and 0<coverage<=100))
+        except (TypeError,ValueError,AttributeError):
+            ready=False;expired=False;value=None
+        values[part]=value if ready else default
+        states[part]="READY" if ready else "REFRESH PENDING" if expired else "UNAVAILABLE" if entry else "PENDING"
     return values,states
 
 def score_row(tech,research,now,holding=False):
@@ -82,7 +93,30 @@ def score_row(tech,research,now,holding=False):
         if technical_mode=="Swing" and s.get("Score Swing") is not None:s={**s,"Score":s["Score Swing"]}
     v3=core.integrated_score_v3(tech,f,n,s)
     v4=core.master_score_v4(tech,f,n,s,holding,policy=tech.get("_calibration_profile"))
-    full=all(states[p]=="READY" for p in PARTS) and v4["Coverage"]>=70 and v3["Coverage"]>=80
+    full=all(states[p]=="READY" for p in PARTS) and v4["Coverage"]>=70 and v3["Coverage"]>=80 and f.get("Financial Model")!="UNKNOWN" and ((number(s.get("Coverage")) or 0) if s.get("Coverage") is not None else 100)>=100
+    technical=number(tech.get("Score"))
+    rankable=technical is not None and 0<=technical<=10 and v4["Earned Points"] is not None
+    full=full and rankable
+    missing=[p.title()+": "+state for p,state in states.items() if state!="READY"]
+    if not rankable:missing.insert(0,"Technical: INVALID / UNAVAILABLE")
+    raw_f=(research.get("fundamental") or {}).get("value") or {}
+    # Disclose which criteria were missing even for cached V4.8 research.
+    fund_missing=raw_f.get("Missing Parameters")
+    invalid=raw_f.get("Invalid Parameters",[])
+    if fund_missing is None and raw_f.get("Metrics"):
+        from mp_v41_fundamental import missing_from_metrics
+        fund_missing,invalid=missing_from_metrics(raw_f["Metrics"],raw_f.get("Financial Model"))
+    if states["fundamental"]!="READY" and not raw_f.get("Metrics"):missing.append("Fundamental: metrics not yet retrieved")
+    if raw_f.get("Financial Model")=="UNKNOWN":missing.append("Official industry classification unavailable; generic criteria only")
+    if fund_missing:missing.append("Fundamental metrics: "+", ".join(fund_missing))
+    if invalid:missing.append("Invalid metrics: "+", ".join(invalid))
+    technical_missing=[k for k in ("RSI","ADX","ATR","RVOL","EMA20","EMA50") if number(tech.get(k)) is None]
+    if technical_missing:missing.append("Technical indicators: "+", ".join(technical_missing))
+    raw_n=(research.get("news") or {}).get("value") or {}
+    if states["news"]!="READY" and raw_n.get("Method"):missing.append("News reason: "+str(raw_n["Method"]))
+    if states["news"]=="READY" and not n.get("Latest Publication"):missing.append("News publication timestamp")
+    if states["sector"]=="READY" and s.get("Coverage")==50:missing.append("Sector benchmark unavailable; broad-market relative-strength proxy (50% factor coverage)")
+    if states["fundamental"]=="READY" and not f.get("Provider Updated Time"):missing.append("Fundamental provider update timestamp")
     action=v4["Action"]
     liquid=tech.get("Liquidity Status","UNAVAILABLE")
     event=n.get("Event Risk","UNAVAILABLE")
@@ -105,8 +139,11 @@ def score_row(tech,research,now,holding=False):
     return {"Technical /10":tech.get("Score"),"V3 Integrated /100":v3["Score"],"V3 Coverage %":v3["Coverage"],
             "V3 Signal":v3["Signal"],"Fundamental /10":f.get("Score"),"Fundamental Coverage %":f.get("Coverage"),
             "News /10":n.get("Score"),"News Sentiment":n.get("Label"),"News Confidence %":n.get("Confidence"),
-            "Sector /10":s.get("Score"),"Sector":s.get("Sector"),"AI Consistency /10":v4["AI"]["Score"],
+            "Sector /10":s.get("Score"),"Sector Coverage %":s.get("Coverage",100 if s.get("Available") else 0),"Sector":s.get("Sector"),"AI Consistency /10":v4["AI"]["Score"],
             "Common Score /100":v4["Score"],"Data Coverage %":v4["Coverage"],
+            "Rank Score /100":v4["Earned Points"] if rankable else None,"Rank Status":"FULL" if full else "PARTIAL / RESEARCH ONLY" if rankable else "UNRANKED",
+            "Missing Parameters":"; ".join(missing) or "None reported","Fundamental missing metrics":", ".join(fund_missing or []),"Fundamental invalid metrics":", ".join(invalid or []),
+            "Points breakdown":" · ".join(f"{k} {v:.2f}" for k,v in v4["Points"].items()),"_partial_rankable":rankable,
             "Recommendation":action if full else "HOLD – DATA INCOMPLETE" if holding else "AVOID – DATA INCOMPLETE",
             "Research Status":"READY" if full else "PARTIAL / PENDING",
             "Fundamental Status":states["fundamental"],"News Status":states["news"],"Sector Status":states["sector"],
@@ -118,8 +155,8 @@ def score_row(tech,research,now,holding=False):
             "Research Review":quality_review or "NO ADDITIONAL FLAG", "Statement Basis":f.get("Statement Basis"),
             "Earnings Quality":f.get("Earnings Quality"),"Annual EPS Growth Variability %":f.get("Annual EPS Growth Variability %"),
             "Event Risk":event,"Event Evidence":n.get("Event Evidence"),"Filing Published":f.get("Filing Published"),"Filing URL":f.get("Filing URL"),
-            "Filing Evidence":f.get("Filing Evidence"),"Filing Facts Count":f.get("Filing Facts Count"),"Financial Model":f.get("Financial Model"),
-            "Piotroski F-Score":fm.get("Piotroski F-Score"),"EPS TTM":fm.get("EPS TTM"),"Book Value Per Share":fm.get("Book Value Per Share"),
+            "Filing Evidence":f.get("Filing Evidence"),"Filing Facts Count":f.get("Filing Facts Count"),"Financial Model":f.get("Financial Model"),"Classification Source":(f.get("Profile") or {}).get("classification_source") or "Provider / filing" if (f.get("Profile") or {}).get("sector") else "UNAVAILABLE","Profit Margin Basis":f.get("Profit Margin Basis"),"Free Cash Flow Basis":f.get("Free Cash Flow Basis"),
+            "Recovered financial metrics":"; ".join(f"{k}: {v}" for k,v in (f.get("Recovered Financial Metrics") or {}).items()),"Piotroski F-Score":fm.get("Piotroski F-Score"),"EPS TTM":fm.get("EPS TTM"),"Book Value Per Share":fm.get("Book Value Per Share"),
             "Institutional Holding %":fm.get("Institutional Holding %"),"Promoter Holding %":fm.get("Promoter Holding %"),"Pledged %":fm.get("Pledged %"),
             "ROE":fm.get("ROE"),"ROCE":fm.get("ROCE"),"Revenue YoY":fm.get("Revenue YoY"),"Profit YoY":fm.get("Profit YoY"),
             "Revenue QoQ":fm.get("Revenue QoQ"),"Profit QoQ":fm.get("Profit QoQ"),
@@ -135,26 +172,34 @@ class AutoAnalysisRun:
         self.open=calendar; self.now=now_fn; self.history_fn=history_fn; self.cache=cache
         self.master=master.copy(); self.aliases=aliases or {}
         self.items={int(r["instrument_token"]):{"Exchange":str(r["exchange"]),"Symbol":str(r["tradingsymbol"]),
-                      "Name":str(r.get("name") or r["tradingsymbol"]),"Exchange Code":str(r.get("exchange_token") or ""),"ISIN":str(r.get("isin") or "")}
+                      "Name":str(r.get("name") or r["tradingsymbol"]),"Exchange Code":str(r.get("exchange_token") or ""),"ISIN":str(r.get("isin") or ""),"Official Sector":str(r.get("official_sector") or "") if pd.notna(r.get("official_sector")) else "",
+                      "Official Name":str(r.get("official_company_name") or "") if pd.notna(r.get("official_company_name")) else "",
+                      "Classification Source":str(r.get("classification_source") or "") if pd.notna(r.get("classification_source")) else ""}
                     for r in subscribed.to_dict("records")}
         for item in self.items.values():
             if not item["ISIN"] or item["ISIN"].lower()=="nan":
                 identities,_=rows_for("company_identity",item,self.now())
                 ids={str(r.get("isin","")).upper() for r in identities if r.get("isin")}
                 if len(ids)==1:item["ISIN"]=next(iter(ids))
+        # Share verified industry metadata across listings only by exact ISIN.
+        by_isin={i["ISIN"]:i for i in self.items.values() if i.get("ISIN") and i["ISIN"].lower()!="nan" and i.get("Official Sector")}
+        for item in self.items.values():
+            source=by_isin.get(item.get("ISIN"))
+            if source and not item.get("Official Sector"):
+                for k in ("Official Sector","Official Name","Classification Source"):item[k]=source.get(k,"")
         self.tokens=list(self.items)
         self.signal_archive=SignalArchive(self.cache,self.api_key) if self.cache else None
         self.stats_cache=({},{});self.stats_time=None;self.breadth_cache={};self.breadth_time=None
         self.benchmarks={};self.regimes={};self.company_cache={};self.company_claimed=set()
-        self.lock=RLock(); self.index_lock=RLock(); self.stop_event=Event(); self.threads=[]
+        self.lock=RLock(); self.index_lock=RLock(); self.prefetch_lock=RLock(); self.prefetched_fundamentals=None; self.prefetch_attempted=False; self.cache_primed=False; self.stop_event=Event(); self.threads=[]
         self.exchange_sources=ExchangeSources(cache,self.items,self.stop_event) if cache is not None else None
         self.replay_stats={};self.replay_claimed=set();self.replay_action_seen=set();self.validation_claimed=set()
-        self.history={}; self.history_retry={}; self.history_errors={}; self.index_history={}
+        self.history={}; self.history_retry={}; self.history_errors={}; self.index_history={}; self.index_tokens={}
         self.tech={}; self.tech_errors={}; self.research={}; self.research_claimed=set(); self.research_errors={}
         self.rows={}; self.archive={}; self.broad={}; self.broad_day=None; self._running_since=self.now()
     def start(self):
         for name,fn in (("history",self._history_loop),("technical",self._technical_loop),
-                        ("research-1",self._research_loop),("research-2",self._research_loop),("sources",self._source_loop),("validation",self._validation_loop)):
+                        ("research-1",lambda:self._research_loop(prefer_sector=True)),("research-2",self._research_loop),("sources",self._source_loop),("validation",self._validation_loop)):
             t=Thread(target=fn,name="MarketPilot-"+name,daemon=True); self.threads.append(t); t.start()
     def _source_loop(self):
         if self.exchange_sources is None:return
@@ -275,8 +320,16 @@ class AutoAnalysisRun:
         f=f.loc[f.index.date<now.date()]
         if ckey and len(f)>=60 and f.index[-1].date()==session.day:self.cache.save_history(ckey,f)
         return f
+    def _index_token(self,ticker):
+        # Master/aliases are immutable for this run: resolve each benchmark
+        # once rather than scanning the entire Kite instrument master per stock.
+        with self.index_lock:
+            if ticker not in self.index_tokens:
+                self.index_tokens[ticker]=resolve_instrument(self.master,ticker,self.aliases)[0]
+            return self.index_tokens[ticker]
+
     def _read_index(self,ticker,period="6mo",interval="1d"):
-        token,_=resolve_instrument(self.master,ticker,self.aliases)
+        token=self._index_token(ticker)
         if token is None: return pd.DataFrame()
         now=self.now(); key=(token,now.date())
         # Shared benchmark requests are coalesced; failures are also cached briefly.
@@ -455,7 +508,62 @@ class AutoAnalysisRun:
             if part not in entries: return part
         due=[p for p in PARTS if now>=entries[p]["expires"]]
         return min(due,key=lambda p:entries[p]["expires"]) if due else None
-    def _select_research(self,now,ticks):
+    def _install_research_entry(self,token,part,entry,now):
+        """Caller holds run lock. Re-evaluate sector when better identity
+        metadata arrives, including cross-list/company-cache reuse."""
+        entries=self.research.setdefault(token,{})
+        if part=="fundamental":
+            item=self.items[token]
+            prior=(entries.get("fundamental",{}).get("value",{}).get("Profile") or {}).get("sector") or item.get("Official Sector")
+            current=(entry["value"].get("Profile") or {}).get("sector") or item.get("Official Sector")
+            if current and current!=prior and "sector" in entries:
+                entries["sector"]={**entries["sector"],"expires":now}
+        entries[part]=entry
+
+    def _cached_fundamental_valid(self,entry,item,event,now):
+        if not entry or not event_allows(entry,event,"fundamental",now):return False
+        try:
+            local,_=rows_for("financial_filings",item,now)
+            automatic=self.exchange_sources.matching("financial_filings",item,now) if self.exchange_sources else []
+            cutoff=pd.Timestamp(entry["value"].get("Filing Published") or entry["retrieved"])
+            if cutoff.tzinfo is None:cutoff=cutoff.tz_localize(IST)
+            return not any(pd.Timestamp(r["published_at"])>cutoff for r in local+automatic)
+        except Exception:return False
+
+    def _prime_cached_fundamentals(self,now):
+        """Hydrate actual reusable values for the whole universe before slow
+        per-symbol requests. Runs once via existing worker, not Streamlit.
+        No per-stock provider requests; release the run lock between companies."""
+        if self.cache_primed:return
+        with self.prefetch_lock:
+            if self.cache_primed:return
+            if not self.prefetch_attempted:
+                self.prefetched_fundamentals=prefetch_fundamental(self.cache,self.api_key)
+                self.prefetch_attempted=True
+            payloads=self.prefetched_fundamentals
+            if payloads:
+                from mp_v41_fundamental import upgrade_cached_fundamental
+                for token,item in self.items.items():
+                    if self.stop_event.is_set():break
+                    payload=payloads.get(factor_key(self.api_key,company_id(item),"fundamental",self.mode))
+                    if not payload:continue
+                    stamp=self.now()
+                    cached=decode_factor(payload,"fundamental",self.mode,stamp)
+                    if not cached:continue
+                    meta={"sector":item.get("Official Sector"),"shortName":item.get("Official Name"),"classification_source":item.get("Classification Source")}
+                    cached={**cached,"value":upgrade_cached_fundamental(cached["value"],meta)}
+                    if not cached["value"].get("Available"):continue
+                    with self.lock:
+                        event=dict(getattr(self,"urgent_alerts",{}).get(token,{}))
+                    if not self._cached_fundamental_valid(cached,item,event,stamp):continue
+                    with self.lock:
+                        # A new material event while checking filings supersedes it.
+                        if "fundamental" in self.research.get(token,{}) or not event_allows(cached,getattr(self,"urgent_alerts",{}).get(token),"fundamental",self.now()):continue
+                        self._install_research_entry(token,"fundamental",cached,stamp)
+                        self._publish(token,stamp)
+            self.cache_primed=True
+
+    def _select_research(self,now,ticks,prefer_sector=False):
         with self.lock:
             candidates=[]
             # Reserve one of the two workers for ordinary universe coverage
@@ -471,7 +579,12 @@ class AutoAnalysisRun:
                         self.research_claimed.add(token);self.company_claimed.add(identity);return token,"news"
             for position,token in enumerate(self.tokens):
                 if token in self.research_claimed: continue
-                part=self._due_part(token,now)
+                entries=self.research.get(token,{})
+                sector=entries.get("sector")
+                sector_due=(not sector or now>=sector["expires"])
+                # Reserve existing capacity for fast Zerodha/sector scoring.
+                # Unavailable news or fundamentals must not block sector work.
+                part="sector" if prefer_sector and token in self.history and sector_due else self._due_part(token,now)
                 if part:
                     if part=="news":
                         if now<getattr(self,"urgent_news_retry",{}).get(token,now):continue
@@ -480,7 +593,7 @@ class AutoAnalysisRun:
                     if part!="sector" and identity in self.company_claimed:continue
                     cached=self.company_cache.get(identity)
                     if part!="sector" and cached and now<cached["expires"] and event_allows(cached,alerts.get(token),part,now):
-                        self.research.setdefault(token,{})[part]=cached
+                        self._install_research_entry(token,part,cached,now)
                         self._publish(token,now)
                         continue
                     # Fundamentals/news may be prepared even for quiet constituents.
@@ -489,21 +602,26 @@ class AutoAnalysisRun:
                     if part=="sector" and token not in self.history and token not in self.history_errors:
                         continue
                     e=self.research.get(token,{}).get(part)
-                    candidates.append((bool(e), e["expires"] if e else self._running_since,
+                    candidates.append((0 if prefer_sector and part=="sector" else 1,bool(e), e["expires"] if e else self._running_since,
                                        position,token,part))
             if not candidates: return None
-            _,_,_,token,part=min(candidates)
+            _,_,_,_,token,part=min(candidates)
             self.research_claimed.add(token)
             if part!="sector":self.company_claimed.add((company_id(self.items[token]),part))
             return token,part
     def _research_ready(self,active,now,ticks):
         return active and any(evaluate_tick(ticks.get(t),now)["trade_fresh"] for t in self.tokens)
-    def _research_loop(self):
+    def _research_loop(self,prefer_sector=False):
         while not self.stop_event.is_set():
             active,now,ticks=self._active()
             if not self._research_ready(active,now,ticks):
                 self.stop_event.wait(2); continue
-            chosen=self._select_research(now,ticks)
+            try:self._prime_cached_fundamentals(now)
+            except Exception:
+                # The existing per-item cache/provider path is still available.
+                self.cache_primed=True
+            now=self.now()
+            chosen=self._select_research(now,ticks,prefer_sector=prefer_sector)
             if chosen is None:
                 self.stop_event.wait(2); continue
             token,part=chosen
@@ -513,23 +631,25 @@ class AutoAnalysisRun:
                 first=part not in self.research.get(token,{})
             item=self.items[token]; symbol=item["Symbol"]; exchange=item["Exchange"]
             ticker=symbol+(".NS" if exchange=="NSE" else ".BO")
-            cached=read_factor(self.cache,self.api_key,company_id(item),part,self.mode,now) if first and part=="fundamental" else None
-            if cached and not event_allows(cached,claimed_event,part,now):cached=None
-            # A known newer filing must supersede a restart cache.
+            cached=None
+            if first and part=="fundamental":
+                # Both research workers share a single bounded cache retrieval.
+                with self.prefetch_lock:
+                    if not self.prefetch_attempted:
+                        self.prefetched_fundamentals=prefetch_fundamental(self.cache,self.api_key)
+                        self.prefetch_attempted=True
+                    payload=self.prefetched_fundamentals.get(factor_key(self.api_key,company_id(item),part,self.mode)) if self.prefetched_fundamentals is not None else None
+                cached=decode_factor(payload,part,self.mode,now) if payload else read_factor(self.cache,self.api_key,company_id(item),part,self.mode,now) if self.prefetched_fundamentals is None else None
             if cached and part=="fundamental":
-                try:
-                    local,_=rows_for("financial_filings",item,now)
-                    automatic=self.exchange_sources.matching("financial_filings",item,now) if self.exchange_sources else []
-                    known=cached["value"].get("Filing Published")
-                    cutoff=pd.Timestamp(known) if known else pd.Timestamp(cached["retrieved"])
-                    if cutoff.tzinfo is None:cutoff=cutoff.tz_localize(IST)
-                    if any(pd.Timestamp(r["published_at"])>cutoff for r in local+automatic):cached=None
-                except Exception:cached=None
+                from mp_v41_fundamental import upgrade_cached_fundamental
+                cached={**cached,"value":upgrade_cached_fundamental(cached["value"],{"sector":item.get("Official Sector"),"shortName":item.get("Official Name"),"classification_source":item.get("Classification Source")})}
+            if cached and not self._cached_fundamental_valid(cached,item,claimed_event,now):cached=None
             try:
                 if cached:value=cached["value"]
                 elif part=="fundamental":
                     official,_=financial_record(item,now,self.exchange_sources)
-                    value=core.fundamental_assessment_v3(ticker,official) if official else core.fundamental_assessment_v3(ticker)
+                    meta={"sector":item.get("Official Sector"),"shortName":item.get("Official Name"),"classification_source":item.get("Classification Source")}
+                    value=core.fundamental_assessment_v3(ticker,official,classification=meta) if item.get("Official Sector") else core.fundamental_assessment_v3(ticker,official) if official else core.fundamental_assessment_v3(ticker)
                 elif part=="news":
                     with self.lock:
                         f=self.research.get(token,{}).get("fundamental",{}).get("value",{})
@@ -548,7 +668,7 @@ class AutoAnalysisRun:
                     value["Headlines"]=headlines
                 else:
                     with self.lock: f=self.research.get(token,{}).get("fundamental",{}).get("value",{})
-                    sector=(f.get("Profile") or {}).get("sector","")
+                    sector=(f.get("Profile") or {}).get("sector") or item.get("Official Sector","")
                     def provider(t,p,i):
                         if t==ticker:
                             with self.lock: daily=self.history.get(token,{}).get("daily")
@@ -566,11 +686,11 @@ class AutoAnalysisRun:
                 self.research_claimed.discard(token)
                 self.company_claimed.discard((company_id(item),part))
                 if self.stop_event.is_set(): return
-                saved=cached or {"value":value,"expires":done+timedelta(seconds=(RETRY if part=="fundamental" and self.exchange_sources and not value.get("Filing Published") else getattr(self,"news_ttl",TTL[part]) if part=="news" else TTL[part]) if available else RETRY),"retrieved":done}
+                saved=cached or {"value":value,"expires":done+timedelta(seconds=(getattr(self,"news_ttl",TTL[part]) if part=="news" else TTL[part]) if available else RETRY),"retrieved":done}
                 newer=getattr(self,"urgent_alerts",{}).get(token,{})
                 superseded=bool(newer.get("id")!=claimed_id and newer and not event_allows({**saved,"retrieved":now},newer,part,done))
                 if superseded:saved={**saved,"expires":done}
-                self.research.setdefault(token,{})[part]=saved
+                self._install_research_entry(token,part,saved,done)
                 if part!="sector":self.company_cache[(company_id(item),part)]=saved
                 self._publish(token,done)
             if not cached and not superseded and available and part=="fundamental":
@@ -719,10 +839,10 @@ class AutoAnalysisController:
             if old and old.access==access and old.api_key==key:
                 with old.lock:
                     if type(new)==type(old) and not post:
-                        new.history={t:h for t,h in old.history.items() if t in new.items}
+                        new.history={t:h for t,h in old.history.items() if t in new.items and old.items.get(t)==new.items[t]}
                     new.research={t:{p:e for p,e in v.items() if p=="fundamental" or p=="news" and new.mode==old.mode or p=="sector" and type(new)==type(old) and new.mode==old.mode and not post}
                                   for t,v in old.research.items() if t in new.items and old.items.get(t)==new.items.get(t)}
-                    new.archive={t:dict(v) for t,v in old.archive.items() if t in new.items}
+                    new.archive={t:dict(v) for t,v in old.archive.items() if t in new.items and old.items.get(t)==new.items[t]}
                     # In-flight real news must survive a user mode switch even
                     # if a durable archive write has not completed yet.
                     if hasattr(old,"urgent_alerts") and hasattr(new,"urgent_alerts"):
