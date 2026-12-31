@@ -1,13 +1,13 @@
 {
-  "release": "V4.9.1 Research Quality & Speed 2026-12-31",
+  "release": "V4.9.1 Owner-only Security Edition 2026-12-31",
   "sha256": {
     ".dockerignore": "5abd0e419e4106647de740558f44c619f7026833de6ba17f94941ed31af9ff3e",
-    ".env.example": "1996e43dc195709ec492ce2f5e0ca7c912c6faa2f36d69babdf8fb8bdb472486",
-    ".gitignore": "36d37e7d499957d1cd2cb78190ec73a0cf66db06af22eaf19aa41a6691a037b3",
+    ".env.example": "caf90dc28f91df443374807b4c7cf8285f41e1eab657efa585e35f0ba65eccbe",
+    ".gitignore": "646e8fa4966701910c2ae0e83bdc82492e1c5f93e3f774675f36f7e4dd469ba0",
     "DEPLOY_24X7_GU.md": "ed3aae149ed010c57ec5ff95f38b6da792a45136a9baf16d19fda7eee25f667d",
     "Dockerfile": "1b30ea5088f95fe30cf95fcca10cef4eadac134a6fb9fac60b1e428493fb2ef7",
-    "README_GU.md": "05b47401b4d755c4b9f211d6396b3b97bdf46228c0de1daa75dacb4caf98b880",
-    "RELEASE_README_GU.md": "43235415ddb97ab20f7c17fcedefcab2574092a3926522951c0e7fa75b65637b",
+    "README_GU.md": "ae561790e11f35fcbcb6099889ca8c596a13e8b1801f280d88075386427c5442",
+    "RELEASE_README_GU.md": "e4dd6fbcb681eecb677f08189650cfe36dd2852f498189ed48eeb3b773696970",
     "V41_RESEARCH_GU.md": "6d6f08a3d41c5e75f3b97d35f55659ee49779ec58e8c7a941ac14e9373dd064f",
     "V42_AUTOMATIC_RESEARCH_GU.md": "73ce18c7fed9f740fae1224855267e65db45e0b931a5abe7458efbc37b118694",
     "V43_MODE_RESEARCH_GU.md": "6072de0d3465199b3defc1c7ac74efdb1c51c9db23db89ebf75e19fecafc0ddb",
@@ -16,10 +16,12 @@
     "V46_REPORT_FIRST_GU.md": "bc5ecfacc80fd80377b853771fb63ad19733179884c64366e83d25e4332be52c",
     "V47_RESEARCH_QUALITY_GU.md": "f5b97992d78f1963460e501a87885da774da4357cdbba5b376b8f4ca0a9f68ca",
     "V48_FORWARD_MONITORING_GU.md": "7a18b1f19890d001e6275d55ab4662e6a007b9b3fb3f9a40d48a3dba1a6f0f35",
-    "V491_QUALITY_SPEED_GU.md": "bc273f16281f3f66605390eed1a1b84f1f32cdaf0ccd42e233bcced95615351f",
+    "V491_OWNER_SECURITY_GU.md": "119e359fef929f735ad1af33fdd721a1b3c8180496ed5bce0f603da64cc17a2b",
+    "V491_QUALITY_SPEED_GU.md": "26b0c7001b6153949a459b7b8a9ea18ee3657d2ad180b93aad34eaf372e82430",
     "V49_RESEARCH_AUDIT_GU.md": "943ed16c4c415a6d0eb206224eb87b8816e83b52fc0ce81ae4a3008102962e11",
-    "app.py": "20cdca2e7e4d0c77187a09aa0e43369f5ade28db3539cdb72c71ef19799853af",
+    "app.py": "ce0e9c44d2dcd983297a636f2322488d01fafbe664b2e542a03633f04f271449",
     "calibrate_history_v44.py": "730aeccb3fc6bb53d250561d9bb070c9fadc5298d3c32c996321e4d23e0b6611",
+    "create_owner_password.py": "e7f0cc6cb6ce3c11254be8cf328c212f1e86c43090118725fa2fd980a748094e",
     "data/README.md": "d3c6194fd984527ca1ae48c969b110b449158f1c506478df02c462287c6d6562",
     "data/company_identity.example.csv": "174e30c021039c711bf2e8ffc97b078f26f66f578148bd9a201d381c8bbcd0e7",
     "data/corporate_events.example.csv": "367b5b4023e89a00c93bd6fcd473377bee5a4fdd42a8adb7ee8f326e2bd8b20e",
@@ -30,6 +32,7 @@
     "deploy/vps-ubuntu.sh": "3c85f1b23723f498518d011618f424e2cfe9151f426e3b30d911440658e25831",
     "docker-compose.yml": "f6db7067bbc89516b35bb343a3b6b5128bc653cd985e84f8035af5fe9e736c2d",
     "kite_live.py": "4f4c7d9deb63f8bcec4f5e7b04513f5605e02514a01aa1336b75d4c3125e7d5f",
+    "mp_private_access.py": "61c64b6d39b4e7488c823e26d1ce23d67b2e095a17208700c06071865c48ff53",
     "mp_v41_filings.py": "8be3e0d1f2bc5e543d4e8b81d5c9a79ee65619de1dfc927d331c6570cd5edfc3",
     "mp_v41_fundamental.py": "2ad2175b44ddfe3adc3114620b79cc94056b6bcf3d6d7c675d7eaae5713ef379",
     "mp_v41_research.py": "fca1ccb49f287c30b4d9505a3129b4f567f291a6dda94d5a0df812005ad08f56",
@@ -73,6 +76,7 @@
     "tests/test_freshness.py": "adb7828239d06c53c06043f6c19469e01d946879013aad392b9390c94d58fb04",
     "tests/test_oneclick.py": "f30822b358f1459ab0aa8887fb63b2b412a91fd18b2ab930dc01de7b2cb277e5",
     "tests/test_postmarket.py": "ec9a773b6c5b1e0db8d33ff9eb467bb680be9224cf7569dd71171ff4a40151cb",
+    "tests/test_private_access.py": "3f70d79044aed5dd14b9f7960a5d403a483359488028913f04b3dc3886df37a3",
     "tests/test_quality.py": "40f95e22bb5f479636502d3095ba257bfd72e8ed36e33c7ecbec1a03cdd6f00e",
     "tests/test_release.py": "d04969805fbe29261a1f5fb18839b26e44d3246ed17d45f9609e63b1c9296f5f",
     "tests/test_trade_report.py": "e75785e019c24075c593e6b3c30b02dd44d56c7c79ebbe049dd8a267d6b733c3",
@@ -90,6 +94,6 @@
     "token_store.py": "511fc1d898d120e2de754d42e1708bcc2b6cdb1dd52e9c3571730244dc1237ca",
     "universe500.py": "62c9aa1db69376aac1cb00aeab7c534ec0b032a48517a852398093053558a907",
     "validate_signals.py": "87218b76890d8da985232c5dea2bb77d0f0f31a9398d066dc6c72bde61e73fc8",
-    "verify_release.py": "e2216c29a67ea13e33dbff1a355fd39ffb88f9f04d8c7fc962e4bb9a9f837ec8"
+    "verify_release.py": "76e0db31dff2bb5ee6671467701d32abe92665bcdc63e2dbc46a1af7fe6e3375"
   }
 }

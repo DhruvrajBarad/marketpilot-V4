@@ -1,23 +1,45 @@
 """MarketPilot V4 — one screen, one-click, fixed NSE 500 + BSE 500 report."""
 from __future__ import annotations
 import io
-import hmac
 import os
 import tempfile
 import sqlite3
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-import pandas as pd
-import requests
 import streamlit as st
 from dotenv import load_dotenv
-from cryptography.fernet import Fernet
 
 APP_DIR=Path(__file__).resolve().parent
 load_dotenv(APP_DIR/".env")
 st.set_page_config(page_title="MarketPilot V4 | Live Master Report",page_icon="📈",layout="wide",
                    initial_sidebar_state="auto")
+def get_secret(name,default=""):
+    try: value=st.secrets.get(name)
+    except Exception: value=None
+    return str(value or os.getenv(name,default) or "").strip()
+
+from mp_private_access import (HASH_SETTING, LoginLimiter, require_owner_access,
+                               session_is_valid, clear_private_session)
+
+@st.cache_resource
+def owner_login_limiter():
+    # Across all users of the same server process; nothing written to disk.
+    return LoginLimiter()
+
+# Mandatory fail-closed gate. No private services, broker authentication,
+# reports, exports, callbacks or research database initialisation before this.
+require_owner_access(st, get_secret(HASH_SETTING), owner_login_limiter)
+with st.sidebar:
+    if st.button("Lock MarketPilot",key="mp_lock_owner",use_container_width=True):
+        clear_private_session(st)
+        st.rerun()
+
+# Heavy modules load only after an authorised session.
+import pandas as pd
+import requests
+from cryptography.fernet import Fernet
+
 try:
     from kite_live import LiveTickerManager,build_login_url,exchange_request_token,load_equity_instruments,make_kite
     from mp_v4_auto_analysis import AutoAnalysisController,normal_open
@@ -51,25 +73,6 @@ div[data-testid="stMetric"] {background:#f4f7fb;border:1px solid #dfe6ef;border-
 @media (max-width:390px){[data-testid="stHorizontalBlock"]>[data-testid="column"] {min-width:100%!important;}}
 </style>
 """,unsafe_allow_html=True)
-
-def get_secret(name,default=""):
-    try: value=st.secrets.get(name)
-    except Exception: value=None
-    return str(value or os.getenv(name,default) or "").strip()
-
-# Personal-use deployment: optional independent app password. Configure before
-# exposing the app or make the hosting service app private. Credential never
-# written to reports, SQLite or logs; no default password.
-app_password=get_secret("MP_APP_PASSWORD")
-if app_password and not st.session_state.get("mp_private_app_authorized",False):
-    st.title("MarketPilot V4.9.1")
-    entered=st.text_input("Private app password",type="password",key="mp_private_app_input")
-    if st.button("Unlock MarketPilot"):
-        if hmac.compare_digest(entered.encode("utf-8"),app_password.encode("utf-8")):
-            st.session_state["mp_private_app_authorized"]=True
-            st.rerun()
-        else:st.error("Incorrect password")
-    st.stop()
 
 for option in ("MP_CALIBRATION_AUTO_APPLY","MP_URGENT_NEWS","MP_AUTO_EXCHANGE","MP_COMPANION_NEWS_RESEARCH","MP_REPLAY_DURING_MARKET"):
     setting=get_secret(option)
@@ -353,6 +356,9 @@ if get_secret("MP_ADVANCED_MAINTENANCE","0")=="1" and active and active.access==
 refresh=refresh_period(active)
 @st.fragment(run_every=refresh)
 def live_report_fragment():
+    if not session_is_valid(st.session_state,get_secret(HASH_SETTING)):
+        st.rerun()  # full rerun before reading private data
+        return
     if refresh_period(service.controller.current())!=refresh:
         st.rerun()
     render_master_report(service,api_key,st.session_state.get("kite_access_token",""),mode)
@@ -360,8 +366,12 @@ live_report_fragment()
 
 # Small local event revision watch: Swing stays on 30s quote / score display.
 # Only a new event/recalculation causes an immediate report rerender.
-@st.fragment(run_every="5s" if refresh else None)
+@st.fragment(run_every="5s" if refresh else "60s")
 def news_revision_watch():
+    if not session_is_valid(st.session_state,get_secret(HASH_SETTING)):
+        st.rerun()
+        return
+    if not refresh:return  # inactive: expiry check only, no report/API/DB work
     run=service.controller.current()
     if not run or not access or run.api_key!=api_key or run.access!=access or run.mode!=mode:return
     version=(id(run),getattr(run,"urgent_revision",0))

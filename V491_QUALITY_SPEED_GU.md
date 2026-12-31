@@ -31,7 +31,7 @@
 ## 4. Upgrade on Streamlit
 1. Take private database backup through existing sidebar. Retain `MP_DATABASE_URL`, existing Zerodha login and encryption configuration, BSE list and current calendar. Do not restore the backup over the same live database.
 2. Unzip and replace old root code with these files, including all changed modules and tests. Ensure repository entrypoint remains `app.py`. Preserve private secrets/overrides; never commit user data, access tokens, keys, DB URLs or raw backups.
-3. Keep personal app private and use the existing optional `MP_APP_PASSWORD` gate. Reboot once, renew daily Zerodha token if needed, and choose Intraday or Swing then Generate V4 Report.
+3. SECURITY EDITION: Follow [V491_OWNER_SECURITY_GU.md](V491_OWNER_SECURITY_GU.md) and configure the required `MP_APP_PASSWORD_HASH` before updating source. The earlier optional plaintext password is not accepted. Keep the app private. Reboot once, unlock with the owner password, renew Zerodha token if needed and generate the report.
 4. During market hours verify fresh quote/price counts, first 15-minute candle after 09:31 for a normal 09:15 opening, all mapped constituents, partial/full ranks, rank vs normalized common score, missing parameters, source and time. Check only full eligible buy/watch shortlist. Check after-close report and audit counters.
 5. `python verify_release.py` tests source manifest and dependencies; `python -m unittest discover -s tests -q` runs regression tests. Source compiles and 172 tests passed in development. Runtime dependencies (Streamlit, Kite Connect, yfinance and others) are not installed in the current executor, so the actual live account/runtime cannot be validated here. No changes have been deployed directly to GitHub or Streamlit.
 

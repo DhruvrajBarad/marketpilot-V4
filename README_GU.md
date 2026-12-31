@@ -1,3 +1,7 @@
+# V4.9.1 Owner-only Security Edition
+
+**Deploy કરતાં પહેલાં [V491_OWNER_SECURITY_GU.md](V491_OWNER_SECURITY_GU.md) વાંચીને MP_APP_PASSWORD_HASH સેટ કરો. Hash વગર એપ ખુલશે નહીં.**
+
 # V4.9.1 update
 
 નવા version માટે પહેલા [V491_QUALITY_SPEED_GU.md](V491_QUALITY_SPEED_GU.md) જુઓ. મૂળ audit: [V49_RESEARCH_AUDIT_GU.md](V49_RESEARCH_AUDIT_GU.md). અગાઉની V4.8 અને મૂળ setup સૂચનાઓ નીચે જાળવેલી છે.

@@ -21,6 +21,7 @@ if missing:
     print("Runtime dependencies not installed:", ", ".join(missing))
     print("Install requirements.txt before running Streamlit.")
     sys.exit(2)
+from mp_private_access import make_verifier, verify_password, session_is_valid
 from mp_v4_quality import utc_now, news_metadata, tick_ages, corroboration
 from mp_v4_market import resolve_instrument
 from mp_v4_evidence import provider_dates
