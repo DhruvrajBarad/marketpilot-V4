@@ -58,7 +58,7 @@ class EventMixin:
     """Mixin on stable engine. One shared urgent ledger, no 1000-symbol duplicate WebSocket."""
     def _init_events(self):
         self.urgent_alerts={};self.urgent_seen={};self.urgent_revision=0;self.urgent_wake=Event();self.urgent_retry={};self.urgent_news_retry={}
-        self.news_journal=NewsJournal(self.cache,self.api_key,self.now());self.bulk_headlines={};self.news_aliases=build_aliases(self.items)
+        self.news_journal=NewsJournal(self.cache,self.api_key,self.now());self.bulk_headlines={};self.news_journal_primed=False;self.news_aliases=build_aliases(self.items)
         self.urgent_key=scope(self.api_key)+"|events-v44"
         if self.cache:
             found=self.cache.get("urgent_events_v44",self.urgent_key)
@@ -68,10 +68,64 @@ class EventMixin:
                     for token,it in self.items.items():
                         old=saved.get("alerts",{}).get(it["Exchange"]+":"+it["Symbol"])
                         if old and pd.Timestamp(old["until"])>pd.Timestamp(self.now()):
+                            if getattr(self,"simple_research",False):
+                                from mp_v51_identity import item_matches,alert_severity
+                                official="EXCHANGE ANNOUNCEMENT" in old.get("evidence","")
+                                if not official and not item_matches(old.get("title",""),it):continue
+                                old={**old,"severity":alert_severity(old.get("category",""),old.get("title",""),official)}
                             # Previous-mode summaries are not fresh setups for the new run.
                             self.urgent_alerts[token]={**old,"mode_results":{},"pending":True}
                 except Exception:pass
         self.urgent_revision=len(self.urgent_alerts)
+    def _prime_news_journal(self,now):
+        # Only the news worker calls this. Do not hold the live run lock
+        # during the database query. Live feed items win over archived duplicates.
+        if self.news_journal_primed:return
+        try:
+            recovered=self.news_journal.recent_headlines(self.items,now,3 if self.mode=="Intraday" else 14)
+            with self.lock:
+                for token,rows in recovered.items():
+                    present=list(self.bulk_headlines.get(token,[]))
+                    seen={(x["title"],str(x["Published UTC"])) for x in present}
+                    present.extend(x for x in rows if (x["title"],str(x["Published UTC"])) not in seen)
+                    self.bulk_headlines[token]=sorted(present,key=lambda x:pd.Timestamp(x["Published UTC"]),reverse=True)[:24]
+            self._prime_cached_news(now)
+        finally:
+            # Failed archival recovery must not stop live targeted retrieval.
+            self.news_journal_primed=True
+
+    def _prime_cached_news(self,now):
+        """Install already-computed, unexpired target-RSS scores in bulk. New
+        journal publications, fresh events, or changed official risk force a
+        new targeted check. Cached score dates never get extended."""
+        from mp_v47_cache import prefetch_news,decode_factor,key,event_allows
+        from mp_v41_filings import company_id,event_assessment
+        news_account=self.api_key+("|v51-news" if getattr(self,"simple_research",False) else "")
+        payloads=prefetch_news(self.cache,news_account,self.mode)
+        for token,item in self.items.items():
+            if self.stop_event.is_set():return
+            identity=company_id(item)
+            payload=payloads.get(key(news_account,identity,"news",self.mode))
+            if not payload:continue
+            stamp=self.now()
+            entry=decode_factor(payload,"news",self.mode,stamp)
+            if not entry:continue
+            value=entry["value"]
+            if getattr(self,"simple_research",False) and value.get("Identity Policy")!="STRICT_V51":continue
+            if value.get("News Coverage Method")!="JOURNAL + BULK + TARGETED RSS RESPONSE" or value.get("Targeted Source Unavailable") or value.get("Targeted Check Pending"):continue
+            try:
+                cutoff=pd.Timestamp(entry["retrieved"])
+                current,events=event_assessment(item,stamp,self.exchange_sources)
+                if current.get("Event Risk")!=value.get("Event Risk") or any(pd.Timestamp(e["published_at"])>cutoff for e in events):continue
+                with self.lock:
+                    if "news" in self.research.get(token,{}) or not event_allows(entry,self.urgent_alerts.get(token),"news",stamp):continue
+                    if any(pd.Timestamp(h["Published UTC"])>cutoff for h in self.bulk_headlines.get(token,[])):continue
+                    cached={**entry,"value":{**value,**current,"News Coverage Method":"TARGETED RSS CACHE / WITHIN ORIGINAL TTL"}}
+                    self._install_research_entry(token,"news",cached,stamp)
+                    self.news_targeted.add((identity,"news"));self.company_cache[(identity,"news")]=cached
+                    self._publish(token,stamp)
+            except (ValueError,TypeError,KeyError,AttributeError):continue
+
     def _persist_events(self):
         if not self.cache or self.stop_event.is_set():return
         with self.lock:
@@ -180,6 +234,12 @@ class EventMixin:
     def _register_urgent(self,token,event,now,official,already_researched=False):
         if self.stop_event.is_set():return False
         eid=event_id(event);it=self.items[token]
+        simple=getattr(self,"simple_research",False)
+        if simple:
+            from mp_v51_identity import item_matches,alert_severity
+            if not official and not item_matches(event.get("subject",""),it):return False
+            severity=alert_severity(event.get("category",""),event.get("subject",""),official)
+        else:severity="MATERIAL_REVIEW"
         key=it["Exchange"]+":"+it["Symbol"]+"|"+eid
         with self.lock:
             if key in self.urgent_seen:return False
@@ -188,13 +248,13 @@ class EventMixin:
             if len(self.urgent_seen)>15000:
                 self.urgent_seen={k:v for k,v in self.urgent_seen.items() if pd.Timestamp(now)-pd.Timestamp(v)<pd.Timedelta(days=7)}
             existing=self.urgent_alerts.get(token)
-            if existing and pd.Timestamp(existing["published"])>pd.Timestamp(event["published_at"]):
+            if existing and (pd.Timestamp(existing["published"])>pd.Timestamp(event["published_at"]) or simple and existing.get("severity")=="MATERIAL_REVIEW" and severity=="REFRESH_ONLY" and pd.Timestamp(existing["until"])>pd.Timestamp(now)):
                 return False
             category=str(event.get("category","ANNOUNCEMENT"))
             self.urgent_alerts[token]={"id":eid,"title":str(event.get("subject",""))[:300],"published":str(event["published_at"]),
                 "detected":now.isoformat(),"source":str(event.get("source_url",""))[:500],
                 "evidence":("RECOVERED EXCHANGE ANNOUNCEMENT" if (pd.Timestamp(now)-pd.Timestamp(event["published_at"])).total_seconds()>86400 else "EXCHANGE ANNOUNCEMENT") if official else "HEADLINE / NOT FACT VERIFIED",
-                "category":category,"until":(now+timedelta(hours=2)).isoformat(),"pending":not already_researched,"mode_results":{}}
+                "category":category,"severity":severity,"until":(min(now+timedelta(hours=2),pd.Timestamp(event["published_at"])+timedelta(hours=24)) if simple else now+timedelta(hours=2)).isoformat(),"pending":not already_researched,"mode_results":{}}
             self.urgent_retry.pop(token,None);self.urgent_news_retry.pop(token,None)
             # Invalidate only affected company news; no mass universe rescan.
             if not already_researched:
@@ -225,7 +285,7 @@ class EventMixin:
         with self.lock:
             event=self.urgent_alerts.get(token)
             if event and event["id"]==claimed_id:
-                if not (value.get("Available") and value.get("Score") is not None):
+                if not (value.get("Available") and value.get("Score") is not None) and not (getattr(self,"simple_research",False) and value.get("News Coverage Method")=="JOURNAL + BULK + TARGETED RSS RESPONSE" and not value.get("Targeted Source Unavailable")):
                     self.urgent_news_retry[token]=done+timedelta(minutes=2)
                 else:
                     self.urgent_news_retry.pop(token,None)
@@ -241,6 +301,12 @@ class EventMixin:
         self.urgent_wake.set()
     def _event_overlay(self,token,row,now,event):
         if not event or pd.Timestamp(now)>=pd.Timestamp(event["until"]):return
+        if getattr(self,"simple_research",False) and event.get("severity")=="REFRESH_ONLY":
+            row.update({"News Alert":event["title"],"News Published IST":event["published"],"News Alert Evidence":event["evidence"],
+                        "News Alert State":"RESEARCH QUEUED" if event["pending"] else "NEWS RESEARCH UPDATED"})
+            if event["pending"] and row.get("Recommendation")=="STRONG BUY":
+                row["Recommendation"]="BUY WATCH";row["Entry Status"]="NEWS RESEARCH PENDING / WATCH";row["Trade Confirmation"]="REVIEW"
+            return
         row.update({"News Alert":event["title"],"News Published IST":event["published"],"News Detected IST":event["detected"],
                     "News Alert Source":event["source"],"News Alert Evidence":event["evidence"],
                     "News Review Until":event["until"],"News Alert State":"RESEARCH QUEUED" if event["pending"] else "REVIEW WINDOW",
@@ -264,7 +330,7 @@ class EventMixin:
         while not self.stop_event.is_set():
             active,now,_=self._active()
             task=None
-            if active and self.core_warmup_complete():
+            if active and (getattr(self,"simple_research",False) or self.core_warmup_complete()):
                 with self.lock:
                     for token,event in self.urgent_alerts.items():
                         if pd.Timestamp(event["until"])<=pd.Timestamp(now) or event["pending"]:continue
@@ -292,12 +358,13 @@ class EventMixin:
         session=session_for(self.open,now)
         expected=expected_bar(today_session(self.open,now),now,15) if not post and self.mode=="Intraday" else None
         valid_plan=bool(plan and session and (pd.Timestamp(plan[1]["Candle time"]).date()==session.day if post or self.mode=="Swing" else pd.Timestamp(plan[1]["Candle time"])==expected))
-        if valid_plan and all(v=="READY" for v in states.values()):
+        simple=getattr(self,"simple_research",False)
+        if valid_plan and (simple or all(v=="READY" for v in states.values())):
             result[self.mode]={"score":number(plan[2].get("Common Score /100")),"status":"RECALCULATED / NEWS REVIEW","recommendation":plan[2].get("Recommendation"),"candle":str(plan[1].get("Candle time"))}
         else:result[self.mode]={"score":None,"status":"RESEARCH DATA PENDING"}
         other=other_mode(self)
         result[other]={"score":None,"status":"RESEARCH DATA PENDING"}
-        if all(v=="READY" for v in states.values()) and hist.get("daily") is not None:
+        if (simple or all(v=="READY" for v in states.values())) and hist.get("daily") is not None and "news" in entry:
             daily=hist["daily"];session=session_for(self.open,now)
             if session and not daily.empty and daily.index[-1].date()==session.day:
                 raw=daily;five=None;ready=True
@@ -314,18 +381,23 @@ class EventMixin:
                         ready=end is not None and not raw.empty and raw.index[-1]==end and pd.date_range(today.start,end,freq="15min").isin(raw.index).all()
                     raw,_=adjusted_history(raw,it,now,self.exchange_sources)
                 if ready and not raw.empty:
-                    tech,err=core.analyze_stock(it["Symbol"],it["Exchange"],"1y" if other=="Swing" else "14d","1d" if other=="Swing" else "15m",other,self.broad.get(it["Exchange"],"UNKNOWN"),raw_override=raw,daily_override=daily,now_fn=self.now,open_fn=lambda _:False,include_chart=False,five_override=five,stable_research=True)
+                    if simple:
+                        from mp_v50_simple import simple_technical
+                        tech=simple_technical(raw,daily,other,now)
+                    else:tech,err=core.analyze_stock(it["Symbol"],it["Exchange"],"1y" if other=="Swing" else "14d","1d" if other=="Swing" else "15m",other,self.broad.get(it["Exchange"],"UNKNOWN"),raw_override=raw,daily_override=daily,now_fn=self.now,open_fn=lambda _:False,include_chart=False,five_override=five,stable_research=True)
                     if tech:
                         tech.update({**momentum(daily,self.benchmarks.get(it["Exchange"])),**liquidity({},daily,post=True),**long_factors(daily,tech.get("ATR")),"Corporate Action Status":hist.get("factors",{}).get("Corporate Action Status","UNVERIFIED PRICE BASIS"),"Market Regime":self.regimes.get(it["Exchange"],"UNKNOWN"),"_stable_research":True})
                         if other=="Swing" and (tech.get("Long Trend")!="BULLISH" or (number(tech.get("Relative Momentum 6M %")) or 0)<=0):tech["Signal"]="WATCH"
                         evt,events=event_assessment(it,now,self.exchange_sources)
                         prev=values["news"];profile=values["fundamental"].get("Profile") or {}
-                        n=news_assessment(prev.get("Headlines",[]),now,profile.get("shortName") or it["Name"],it["Symbol"],events,mode=other)
+                        n=news_assessment((entry["news"].get("value") or {}).get("Headlines",[]) if simple else prev.get("Headlines",[]),now,profile.get("shortName") or it["Name"],it["Symbol"],events,mode=other,allow_model=not simple,**({"strict_identity":True,"identity_names":(it.get("Official Name"),it.get("Name"))} if simple else {}))
                         n.update(evt)
+                        if simple:
+                            for field in ("Targeted Check Pending","Targeted Source Unavailable","News Coverage Method"):n[field]=(entry["news"].get("value") or {}).get(field)
                         re={**entry,"news":{**entry["news"],"value":n}}
-                        if self.calibration:tech["_calibration_profile"]=self.calibration.profile(other)
-                        other_row=score_row(tech,re,now)
-                        if other_row["_rankable"]:result[other]={"score":number(other_row["Common Score /100"]),"status":"RECALCULATED / NEWS REVIEW"+(" / HISTORICAL SECTOR" if other=="Intraday" else ""),"recommendation":other_row["Recommendation"],"candle":str(raw.index[-1])}
+                        if self.calibration and not simple:tech["_calibration_profile"]=self.calibration.profile(other)
+                        other_row=self._score_row(tech,re,now) if simple else score_row(tech,re,now)
+                        if other_row["_rankable"] or simple and other_row["_partial_rankable"]:result[other]={"score":number(other_row["Common Score /100"]),"status":"RECALCULATED / NEWS REVIEW"+(" / HISTORICAL SECTOR" if other=="Intraday" else ""),"recommendation":other_row["Recommendation"],"candle":str(raw.index[-1])}
         with self.lock:
             if self.urgent_alerts.get(token,{}).get("id")==eid and not self.stop_event.is_set():
                 if self.urgent_alerts[token].get("mode_results")!=result:

@@ -57,6 +57,17 @@ def prefetch_fundamental(cache,account):
         return dict(rows)
     except Exception:return None
 
+def prefetch_news(cache,account,mode):
+    """One scoped query. Only a valid, successfully retrieved target response
+    can avoid a new targeted request on restart; caller checks new events."""
+    if not cache:return {}
+    prefix=scope(account)+":"
+    try:
+        with cache._db() as db:
+            return dict(db.execute("SELECT key,payload FROM objects WHERE kind=? AND substr(key,1,?)=? AND key LIKE ?",
+                (KIND,len(prefix),prefix,prefix+"%:news:"+mode)).fetchall())
+    except Exception:return {}
+
 def save(cache,account,company,part,mode,entry):
     if not cache or part not in {"fundamental","news"}:return False
     try:
@@ -114,10 +125,13 @@ def warm_intraday(run,token,now,interval,days):
         if prior and prior.day<session.day:
             prior_interval="15minute-v42-90d" if interval=="15minute" else "5minute"
             prior_key=run.cache.history_key(run.api_key,[int(token),item["Exchange"],item["Symbol"]],prior_interval,prior)
-            previous=valid(run.cache.read_history(prior_key))
-            if len(previous)>=60 and previous.index[-1].date()==prior.day:
-                grid=pd.date_range(prior.start,pd.Timestamp(prior.end)-pd.Timedelta(minutes=minutes),freq=f"{minutes}min")
-                if grid.isin(previous.index).all():cached=previous
+            prior_live=run.cache.history_key(run.api_key,[int(token),item["Exchange"],item["Symbol"]],interval+"-raw-live-v47",prior)
+            for previous_key in (prior_key,prior_live):
+                previous=valid(run.cache.read_history(previous_key))
+                if len(previous)>=60 and previous.index[-1].date()==prior.day:
+                    grid=pd.date_range(prior.start,pd.Timestamp(prior.end)-pd.Timedelta(minutes=minutes),freq=f"{minutes}min")
+                    if grid.isin(previous.index).all():
+                        cached=previous;break
     if len(cached)>=60:
         if complete(cached):
             return cached
@@ -128,3 +142,28 @@ def warm_intraday(run,token,now,interval,days):
     # Cache only even when today's grid is incomplete: next read attempts repair.
     if len(f)>=60:run.cache.save_history(ck,f)
     return f
+
+
+def extend_daily(run,token,identity,session,now,cache_interval="day"):
+    """Reuse verified raw daily history within a short gap, request only missing
+    dates, and require every expected new trading session. Fall back to the
+    original full request when the cache or calendar evidence is insufficient."""
+    from mp_v4_auto_analysis import clean_history
+    if not run.cache or not hasattr(run.cache,"latest_history") or not hasattr(run.open,"session"):return None
+    try:
+        old=clean_history(run.cache.latest_history(run.api_key,identity,cache_interval))
+        if len(old)<60:return None
+        last=old.index[-1].date()
+        gap=(session.day-last).days
+        if not 0<gap<=10:return None
+        # Fetch enough dates to cover ALL new completed sessions, including
+        # holidays and weekend gaps. No current forming daily bar is retained.
+        new=clean_history(run._fetch(token,max(2,(now.date()-last).days+1),"day"))
+        if new.empty:return None
+        new=new.loc[(new.index.date>last)&(new.index.date<=session.day)]
+        expected=[last+timedelta(days=d) for d in range(1,gap+1) if run.open.session(last+timedelta(days=d))]
+        if not expected or not set(expected).issubset(set(new.index.date)):return None
+        joined=clean_history(pd.concat([old,new]))
+        joined=joined.loc[(joined.index.date>=now.date()-timedelta(days=420))&(joined.index.date<=session.day)]
+        return joined if len(joined)>=60 and joined.index[-1].date()==session.day else None
+    except (ValueError,TypeError,AttributeError,IndexError):return None

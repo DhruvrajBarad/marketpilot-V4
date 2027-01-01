@@ -71,7 +71,8 @@ class SignalArchive:
         for row in frame.to_dict("records"):
             if row.get("Recommendation") not in {"STRONG BUY","BUY WATCH"} or pd.isna(row.get("Rank")):continue
             if row.get("Feed Status") not in {"LIVE","HISTORICAL"}:continue
-            if row.get("Research Engine") in {"V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH"} and row.get("Feed Status")=="LIVE" and row.get("Entry Status")!="LIVE ENTRY CONFIRMED":continue
+            if row.get("Research Engine")=="V5 SIMPLE" and (row.get("Recommendation")!="STRONG BUY" or row.get("Feed Status")!="LIVE"):continue
+            if row.get("Research Engine") in {"V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH","V5 SIMPLE"} and row.get("Feed Status")=="LIVE" and row.get("Entry Status")!="LIVE ENTRY CONFIRMED":continue
             if row.get("Trade Confirmation") not in {"CONFIRMED","REVIEW"}:continue
             values={k:number(row.get(field)) for k,field in (("entry","Entry"),("t1","Target 1"),("t2","Target 2"),("s1","Stop Loss 1"),("s2","Stop Loss 2"),("atr","ATR"))}
             if any(v is None for v in values.values()) or not 0<values["s2"]<values["s1"]<values["entry"]<values["t1"]<values["t2"]:continue

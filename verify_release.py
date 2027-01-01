@@ -53,4 +53,7 @@ from mp_v47_cache import warm_intraday, read, save
 from mp_v47_provider import ProviderGuard
 from mp_v48_calibration import AdaptiveCalibration, evaluate_live, outcome, capture_frame
 from mp_v49_history import AuditedCalibration, validate_observation, shadow_outcome, validate_shadow_record
+from mp_v50_simple import SimpleLiveRun, SimplePostRun, simple_score, simple_technical
+from mp_v50_ui import render
+from mp_v51_identity import identity_match,alert_severity,series_of
 print("Helper imports: OK")

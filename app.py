@@ -74,7 +74,7 @@ div[data-testid="stMetric"] {background:#f4f7fb;border:1px solid #dfe6ef;border-
 </style>
 """,unsafe_allow_html=True)
 
-for option in ("MP_CALIBRATION_AUTO_APPLY","MP_URGENT_NEWS","MP_AUTO_EXCHANGE","MP_COMPANION_NEWS_RESEARCH","MP_REPLAY_DURING_MARKET"):
+for option in ("MP_CALIBRATION_AUTO_APPLY","MP_URGENT_NEWS","MP_AUTO_EXCHANGE","MP_COMPANION_NEWS_RESEARCH","MP_REPLAY_DURING_MARKET","MP_SIMPLE_FINBERT"):
     setting=get_secret(option)
     if setting in {"0","1"}:os.environ[option]=setting
 
@@ -89,7 +89,7 @@ def get_report_service(cache_dir,database_url,require_durable,persistent_volume)
     except Exception:
         cache.backend.close()
         raise StorageError("Research storage initialization failed") from None
-    return OneClickReport(LiveTickerManager(),AutoAnalysisController(),cache=cache,auto_transition=True)
+    return OneClickReport(LiveTickerManager(),AutoAnalysisController(simple=True),cache=cache,auto_transition=True)
 
 @st.cache_data(ttl=86400,show_spinner=False)
 def fetch_nse_members():
@@ -177,7 +177,7 @@ try:
     service=get_report_service(get_secret("MP_CACHE_DIR") or str(APP_DIR/"data"/"runtime_cache"),
                                database_url,get_secret("MP_REQUIRE_DURABLE_STORAGE")=="1",persistent_volume)
 except (sqlite3.Error,OSError,ValueError):
-    st.title("MarketPilot V4.9.1")
+    st.title("MarketPilot V5.1")
     st.error("Research storage could not be opened. Check MP_DATABASE_URL, SSL, database access and requirements, or your persistent volume. No silent SQLite fallback.")
     if st.button("Retry research storage"):st.rerun()
     st.stop()
@@ -286,7 +286,7 @@ with st.sidebar:
         st.caption("Contains research history and saved reports, not stored Zerodha credentials. Keep the app and backup private.")
     st.caption("NSE 500 + BSE 500 only. No order placement.")
 
-st.title("MarketPilot V4.9.1 · Research Master Report")
+st.title("MarketPilot V5.1 · Research Master Report")
 st.caption("NSE 500 + BSE 500 • one-click technical, fundamental, news, sector and consistency analysis")
 controls,stop_control=st.columns([3,1])
 can_generate=bool(api_key and api_secret and encrypted_ready and (request_token or access))
@@ -351,7 +351,7 @@ def refresh_period(run):
         settled=all(t in run.tech or t in run.history_errors for t in run.tokens) and all(
             len(run.research.get(t,{}))==3 for t in run.tokens)
     return "120s" if settled else "30s"
-if get_secret("MP_ADVANCED_MAINTENANCE","0")=="1" and active and active.access==access and access:
+if get_secret("MP_ADVANCED_MAINTENANCE","0")=="1" and active and not getattr(active,"simple_research",False) and active.access==access and access:
     with st.sidebar:render_maintenance(active,api_key,mode)
 refresh=refresh_period(active)
 @st.fragment(run_every=refresh)

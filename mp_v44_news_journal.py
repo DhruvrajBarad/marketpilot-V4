@@ -129,6 +129,33 @@ class NewsJournal:
             db.close()
             for key in unique:self.committed[key]=None
             while len(self.committed)>20000:self.committed.popitem(last=False)
+    def recent_headlines(self,items,now,days=14,limit=50000):
+        """One account-scoped query, not one query per symbol. Use explicit
+        previously matched listings only; never reinterpret exchange filings
+        as publisher news. Publication time is validated again at scoring."""
+        if not self.cache:return {}
+        lookup={v["Exchange"]+":"+v["Symbol"]:t for t,v in items.items()}
+        since=pd.Timestamp(now).tz_convert("Asia/Kolkata")-pd.Timedelta(days=days)
+        with self._db() as db:
+            raw=db.execute("SELECT payload FROM v44_news_journal WHERE scope=? AND published>=? AND published<=? AND provider NOT IN (?,?) ORDER BY published DESC LIMIT ?",
+                (self.scope,since.isoformat(),pd.Timestamp(now).tz_convert("Asia/Kolkata").isoformat(),"NSE official","BSE official",int(limit))).fetchall()
+        result={};seen={}
+        for (payload,) in raw:
+            try:
+                x=json.loads(payload);stamp=pd.Timestamp(x["published_at"])
+                if stamp.tzinfo is None or not since<=stamp<=pd.Timestamp(now):continue
+                title=str(x.get("title") or "").strip();source=str(x.get("source") or "")
+                if not title or not source:continue
+                for label in str(x.get("Matched Symbols") or "").split(","):
+                    token=lookup.get(label.strip())
+                    if token is None or len(result.get(token,[]))>=24:continue
+                    key=(title,stamp.isoformat(),source)
+                    if key in seen.setdefault(token,set()):continue
+                    seen[token].add(key)
+                    result.setdefault(token,[]).append({"title":title,"source":source,"Published UTC":stamp.isoformat(),"link":x.get("link",""),"snippet":x.get("snippet","")})
+            except (ValueError,TypeError,KeyError,AttributeError):continue
+        return result
+
     def read(self,limit=500):
         if not self.cache:return pd.DataFrame()
         with self._db() as db:

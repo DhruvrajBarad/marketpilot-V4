@@ -58,7 +58,10 @@ def load_equity_instruments(api_key: str, access_token: str, exchanges=("NSE", "
         return pd.DataFrame(columns=["instrument_token", "exchange", "tradingsymbol", "name", "segment", "instrument_type"])
     data = pd.concat(frames, ignore_index=True)
     if "instrument_type" in data:
-        data = data[(data["instrument_type"].astype(str).str.upper().eq("EQ") | data.get("segment", pd.Series("", index=data.index)).astype(str).str.upper().eq("INDICES"))]
+        from mp_v51_identity import series_of
+        typ=data["instrument_type"].astype(str).str.upper()
+        units=data["exchange"].eq("NSE") & data["tradingsymbol"].map(series_of).isin({"RR","RT","IV","ID"}) & typ.isin({"REIT","INVIT"})
+        data = data[(typ.eq("EQ") | units | data.get("segment", pd.Series("", index=data.index)).astype(str).str.upper().eq("INDICES"))]
     data = data.drop_duplicates(subset=["exchange", "tradingsymbol", "instrument_token"], keep="first")
     data["instrument_token"] = pd.to_numeric(data["instrument_token"], errors="coerce")
     data = data.dropna(subset=["instrument_token"])

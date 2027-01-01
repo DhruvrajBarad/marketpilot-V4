@@ -1,0 +1,223 @@
+{
+  "audit_as_of": "2027-01-01T09:45:00+05:30",
+  "reports": [
+    {
+      "report_time": "2027-01-01T09:41:29+05:30",
+      "mode": "Intraday",
+      "rows": 1000,
+      "mapped": 996,
+      "fresh_trades": 836,
+      "technical_ready": 608,
+      "ranked": 608,
+      "ranked_without_fresh_trade": 103,
+      "fresh_ranked": 505,
+      "mapping_errors": [
+        "BAGMANE",
+        "BIRET",
+        "EMBASSY",
+        "STLTECH"
+      ],
+      "fundamental_status": {
+        "READY": 995,
+        "UNAVAILABLE": 5
+      },
+      "news_status": {
+        "UNAVAILABLE": 504,
+        "REFRESH PENDING": 332,
+        "READY": 164
+      },
+      "sector_status": {
+        "READY": 625,
+        "PENDING": 370,
+        "UNAVAILABLE": 5
+      },
+      "rec": {
+        "AVOID – DATA INCOMPLETE": 515,
+        "DATA INCOMPLETE": 392,
+        "HOLD — NEWS REVIEW": 71,
+        "AVOID": 12,
+        "HOLD": 10
+      },
+      "analysis_status": {
+        "PARTIAL RESEARCH": 586,
+        "RESEARCH PENDING": 388,
+        "COMPLETE": 22,
+        "MAPPING_ERROR: NOT FOUND": 4
+      },
+      "max_trade_age_s": 1177.907995,
+      "missing_original_filing_update": 991,
+      "news_alert_rows": 123,
+      "corporate_risk": {
+        "UNAVAILABLE": 921,
+        "NO FLAG IN AVAILABLE EVIDENCE": 76,
+        "MATERIAL RISK REVIEW": 2,
+        "CORPORATE ACTION REVIEW": 1
+      },
+      "levels": {
+        "RESISTANCE BEFORE T1": 405,
+        "UNAVAILABLE": 392,
+        "WIDE RISK DISTANCE": 108,
+        "STRUCTURE SUPPORTS T1": 80,
+        "LEVELS UNAVAILABLE": 14,
+        "NO MEASURED RESISTANCE ABOVE ENTRY": 1
+      }
+    },
+    {
+      "report_time": "2027-01-01T09:43:35+05:30",
+      "mode": "Swing",
+      "rows": 1000,
+      "mapped": 996,
+      "fresh_trades": 751,
+      "technical_ready": 995,
+      "ranked": 995,
+      "ranked_without_fresh_trade": 245,
+      "fresh_ranked": 750,
+      "mapping_errors": [
+        "BAGMANE",
+        "BIRET",
+        "EMBASSY",
+        "STLTECH"
+      ],
+      "fundamental_status": {
+        "READY": 995,
+        "UNAVAILABLE": 5
+      },
+      "news_status": {
+        "UNAVAILABLE": 696,
+        "PENDING": 255,
+        "READY": 49
+      },
+      "sector_status": {
+        "READY": 995,
+        "UNAVAILABLE": 5
+      },
+      "rec": {
+        "AVOID – DATA INCOMPLETE": 855,
+        "HOLD — NEWS REVIEW": 122,
+        "HOLD": 9,
+        "AVOID": 8,
+        "DATA INCOMPLETE": 5,
+        "BUY WATCH": 1
+      },
+      "analysis_status": {
+        "PARTIAL RESEARCH": 977,
+        "COMPLETE": 18,
+        "MAPPING_ERROR: NOT FOUND": 4,
+        "RESEARCH PENDING": 1
+      },
+      "max_trade_age_s": 1284.276567,
+      "missing_original_filing_update": 984,
+      "news_alert_rows": 123,
+      "corporate_risk": {
+        "UNAVAILABLE": 938,
+        "NO FLAG IN AVAILABLE EVIDENCE": 59,
+        "MATERIAL RISK REVIEW": 2,
+        "CORPORATE ACTION REVIEW": 1
+      },
+      "levels": {
+        "RESISTANCE BEFORE T1": 688,
+        "STRUCTURE SUPPORTS T1": 246,
+        "WIDE RISK DISTANCE": 52,
+        "LEVELS UNAVAILABLE": 7,
+        "UNAVAILABLE": 5,
+        "NO MEASURED RESISTANCE ABOVE ENTRY": 2
+      }
+    }
+  ],
+  "backup_aggregate": {
+    "observations": 3697,
+    "invalid": 0,
+    "invalid_reasons": {},
+    "research_cohorts": [
+      {
+        "mode": "Intraday",
+        "phase": "LIVE",
+        "grade": "FULL",
+        "status": "PENDING",
+        "count": 22
+      },
+      {
+        "mode": "Intraday",
+        "phase": "LIVE",
+        "grade": "PARTIAL",
+        "status": "PENDING",
+        "count": 577
+      },
+      {
+        "mode": "Intraday",
+        "phase": "POST MARKET",
+        "grade": "FULL",
+        "status": "PENDING",
+        "count": 173
+      },
+      {
+        "mode": "Intraday",
+        "phase": "POST MARKET",
+        "grade": "PARTIAL",
+        "status": "PENDING",
+        "count": 882
+      },
+      {
+        "mode": "Swing",
+        "phase": "LIVE",
+        "grade": "FULL",
+        "status": "PENDING",
+        "count": 47
+      },
+      {
+        "mode": "Swing",
+        "phase": "LIVE",
+        "grade": "PARTIAL",
+        "status": "PENDING",
+        "count": 993
+      },
+      {
+        "mode": "Swing",
+        "phase": "POST MARKET",
+        "grade": "FULL",
+        "status": "PENDING",
+        "count": 20
+      },
+      {
+        "mode": "Swing",
+        "phase": "POST MARKET",
+        "grade": "PARTIAL",
+        "status": "PENDING",
+        "count": 983
+      }
+    ],
+    "signal_rows": [
+      {
+        "mode": "Intraday",
+        "phase": "POST MARKET",
+        "status": "NO ENTRY",
+        "count": 9
+      },
+      {
+        "mode": "Intraday",
+        "phase": "POST MARKET",
+        "status": "PENDING",
+        "count": 8
+      },
+      {
+        "mode": "Swing",
+        "phase": "POST MARKET",
+        "status": "NO ENTRY",
+        "count": 33
+      },
+      {
+        "mode": "Swing",
+        "phase": "POST MARKET",
+        "status": "PENDING",
+        "count": 9
+      },
+      {
+        "mode": "Swing",
+        "phase": "POST MARKET",
+        "status": "RESOLVED",
+        "count": 2
+      }
+    ],
+    "archived_news_rows": 18674
+  }
+}

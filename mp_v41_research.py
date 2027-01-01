@@ -137,7 +137,7 @@ def _finbert():
     from mp_v42_finbert import load_finbert
     return load_finbert()
 
-def news_assessment(items,now,company="",symbol="",events=(),mode="Swing"):
+def news_assessment(items,now,company="",symbol="",events=(),mode="Swing",allow_model=True,strict_identity=False,identity_names=()):
     """Company relevance, time decay, event phrasing and deduplication. RSS is not fact verification."""
     seen=set();records=[];impact=[];relevant=[];model=None;attempted=False;scores=[];weights=[];inferred=0;eligible=0;contextual=0
     names=[x.lower() for x in re.findall(r"[A-Za-z0-9&]+",company) if len(x)>3 and x.lower() not in {"limited","india","company","industries","ltd"}]
@@ -149,7 +149,10 @@ def news_assessment(items,now,company="",symbol="",events=(),mode="Swing"):
         if any(len(tokens & set(old.split()))/max(1,len(tokens | set(old.split())))>=.8 for old in seen):continue
         # Require the actual company identity in the headline or snippet.
         text=(title+" "+snippet).lower()
-        if not any(re.search(r"\b"+re.escape(x)+r"\b",text) for x in names+[symbol.lower()] if x):continue
+        if strict_identity:
+            from mp_v51_identity import identity_match
+            if not identity_match(title,company,symbol,identity_names):continue
+        elif not any(re.search(r"\b"+re.escape(x)+r"\b",text) for x in names+[symbol.lower()] if x):continue
         try:
             stamp=pd.Timestamp(item.get("Published UTC") or parsedate_to_datetime(item.get("published","")))
             if stamp.tzinfo is None:continue
@@ -165,7 +168,7 @@ def news_assessment(items,now,company="",symbol="",events=(),mode="Swing"):
         flagged=age<=24 and is_impact(candidate)
         if flagged:impact.append(candidate)
         if not attempted:
-            model=_finbert();attempted=True
+            model=_finbert() if allow_model else None;attempted=True
         sentiment=None
         if model is not None:
             try:

@@ -14,7 +14,7 @@ DIAGNOSTICS=["Sector Coverage %","Classification Source","Profit Margin Basis","
              "Receive Age (s)","Trade Age (s)","Analysis trade age (s)","Candle start age (s)","Analyzed At IST",
              "Feed Status","History Status","Analysis Status","Research attempted components",
              "Data Source","Trading Date","Session End IST","Calendar Source","Fundamental Status","News Status","Sector Status","Fundamental source",
-             "Fundamental retrieved","Reporting period","Provider update time","News latest publication","News method","FinBERT Headlines","Eligible News Headlines","News sources","Sector method","Filing Published","Filing URL","Filing Evidence","Financial Model","Piotroski F-Score",
+             "Fundamental retrieved","Reporting period","Provider update time","News latest publication","News Coverage Method","News method","FinBERT Headlines","Eligible News Headlines","News sources","Sector method","Filing Published","Filing URL","Filing Evidence","Financial Model","Piotroski F-Score",
              "ROE","ROCE","Revenue YoY","Profit YoY","Revenue QoQ","Profit QoQ","Promoter Holding %","Pledged %","GNPA %","NNPA %","NIM %","Capital Adequacy %",
              "Zerodha P/E","Zerodha P/B","Sector median Zerodha P/E","Sector median Zerodha P/B","Relative Zerodha P/E","Relative Zerodha P/B",
              "RVOL","RVOL Basis","Candle Finality","5m Trend","15m Trend","Hourly Trend","Daily Trend","Weekly Trend","Timeframe Confirmation",
@@ -52,8 +52,11 @@ def render_master_report(service,api_key,access,mode):
     if current.mode!=mode:
         st.info(f"{mode} selected. Click Generate V4 Report to switch from {current.mode}. Previous mode's results are hidden.")
         return
+    if getattr(current,"simple_research",False):
+        from mp_v50_ui import render
+        return render(service,api_key,access,mode)
     timeframe="Completed daily + weekly candles" if mode=="Swing" else "Completed 15m + hourly / daily trend; 5m entry confirmation"
-    st.caption(f"V4.9.1 · {mode} report · {timeframe}")
+    st.caption(f"V4.9.2 · {mode} report · {timeframe}")
     a,b,c=st.columns([1,2,1])
     exchange=a.selectbox("Exchange",["Both","NSE","BSE"],key="mp_report_exchange")
     search=b.text_input("Search symbol or constituent code",key="mp_report_search").strip().upper()
@@ -95,7 +98,12 @@ def render_master_report(service,api_key,access,mode):
     d.metric("Ranked (incl. partial)",f"{int(ranked.sum()):,}")
     counts={ex:int(frame.Exchange.eq(ex).sum()) for ex in ("NSE","BSE")}
     st.caption(f"WebSocket: {'OFF (market closed)' if post else status} · NSE {counts['NSE']} + BSE {counts['BSE']} · Technical ready: {int(technical.sum())} · Research attempted: {int(research.sum())}/{mapped_count}")
-    st.progress(float(research.sum())/max(1,mapped_count),text="Research coverage (attempted, not guaranteed available)")
+    st.progress(float(research.sum())/max(1,mapped_count),text="Initial research attempted (including local evidence; not full coverage)")
+    if "News Coverage Method" in frame:
+        waiting=int(frame["News Coverage Method"].eq("JOURNAL + BULK / TARGETED PENDING").sum())
+        failed=int(frame["News Coverage Method"].eq("TARGETED SOURCE UNAVAILABLE / LOCAL EVIDENCE").sum())
+        ready_counts=" · ".join(f"{part} ready: {int(frame.get(part+' Status',pd.Series(dtype=str)).eq('READY').sum()):,}" for part in ("Fundamental","Sector","News"))
+        st.caption(f"{ready_counts} · Targeted news queued: {waiting:,} · Targeted source unavailable: {failed:,}. Local evidence alone is partial research.")
     if mapped_count!=expected:
         st.warning(f"{expected-mapped_count} constituents have mapping errors. They are included in this report without a live score or rank.")
     if post and not ranked.any():

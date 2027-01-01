@@ -11,7 +11,7 @@ from mp_v4_evidence import provider_dates
 from mp_v4_trade_report import levels
 from mp_v41_fundamental import snapshot,assess
 from mp_v41_research import WEIGHTS,enrich_technical,news_assessment,momentum,number
-from mp_v47_provider import TARGETED_RSS
+from mp_v47_provider import TARGETED_RSS, FUNDAMENTAL_PROVIDER, transport_failure
 
 MARKET_TZ = ZoneInfo("Asia/Kolkata")
 def _india_now():
@@ -45,8 +45,9 @@ def get_fundamental_profile(ticker: str):
             "heldPercentInstitutions", "freeCashflow", "totalRevenue", "totalDebt", "totalCash", "bookValue",
         ]
         return {**{k: info.get(k) for k in fields if info.get(k) is not None}, "Retrieved UTC": utc_now(), "mostRecentQuarter": info.get("mostRecentQuarter"), "lastFiscalYearEnd": info.get("lastFiscalYearEnd")}
-    except Exception:
-        return {}
+    except Exception as exc:
+        failure=transport_failure(exc)
+        return {"_transport_failure":failure} if failure else {}
 
 def _statement_value(frame, candidates, col_index=0):
     if frame is None or getattr(frame, "empty", True):
@@ -80,7 +81,7 @@ def get_financial_statement_snapshot(ticker: str):
         a_cf = getattr(obj, "cashflow", pd.DataFrame())
         return {**snapshot(q_inc,a_inc,q_bal,a_bal,q_cf,a_cf),"Retrieved UTC":utc_now()}
     except Exception as exc:
-        return {"_error": str(exc)}
+        return {"_error":type(exc).__name__,"_transport_failure":transport_failure(exc)}
 
 def fundamental_assessment_v3(ticker: str,official=None,classification=None):
     details={}
@@ -89,9 +90,19 @@ def fundamental_assessment_v3(ticker: str,official=None,classification=None):
         info={"sector":official.get("sector"),"industry":official.get("industry"),"shortName":official.get("company_name")}
         stmt={}
     else:
-        info=get_fundamental_profile(ticker) or {}
+        info={};stmt={}
+        if FUNDAMENTAL_PROVIDER.allow():
+            info=get_fundamental_profile(ticker) or {}
+            failure=info.pop("_transport_failure",None)
+            # An explicit rate limit/timeout does not justify another six
+            # remote requests for the same company. Provider cooldown is
+            # shared; official/local filings remain usable throughout.
+            if not failure:stmt=get_financial_statement_snapshot(ticker) or {}
+            failure=failure or stmt.pop("_transport_failure",None)
+            if failure:FUNDAMENTAL_PROVIDER.failure(rate_limited=failure=="RATE_LIMIT")
+            elif any(k not in {"_error"} for k in info) or any(k not in {"_error"} for k in stmt):FUNDAMENTAL_PROVIDER.success()
+            else:FUNDAMENTAL_PROVIDER.success()  # empty/missing company is not a transport outage
         if classification and not info.get("sector"):info={**classification,**{k:v for k,v in info.items() if v is not None and v!=""}}
-        stmt=get_financial_statement_snapshot(ticker) or {}
         metrics,score,coverage,model=assess(info,stmt,official,details)
     # Cash conversion is compared only inside one reported period/basis.
     basis=str((official or {}).get("basis") or stmt.get("Statement Basis") or "").upper()
@@ -115,23 +126,32 @@ def fundamental_assessment_v3(ticker: str,official=None,classification=None):
             "Filing Facts Count":sum(number is not None for k,number in (official or {}).items() if k in {"roe","roce","profit_margin","revenue_growth_yoy","profit_growth_yoy","equity","debt","eps_ttm","net_income","revenue","gnpa_pct","nnpa_pct","capital_adequacy_pct"}),
             "Provenance":provider_dates(info,stmt)}
 
+class NewsFetchResult(list):
+    """List-compatible result with truthful finite-RSS request coverage."""
+    def __init__(self,rows,succeeded,attempted):
+        super().__init__(rows);self.succeeded=succeeded;self.attempted=attempted
+
 def fetch_comprehensive_news(symbol: str, company_name: str = "", limit: int = 24, query_limit: int = 6):
     """Retrieve accessible Google News RSS headlines/snippets from multiple targeted queries."""
     clean = symbol.upper().replace(".NS", "").replace(".BO", "")
     name = (company_name or clean).strip()
     queries = [f'"{name}" stock India', f'"{name}" quarterly results OR earnings',
                f'"{name}" NSE announcement OR order OR contract', f'"{clean}" shares India company news', f'site:nseindia.com "{clean}" corporate announcement', f'site:bseindia.com "{clean}" corporate announcement']
+    if query_limit==1:queries=[f'"{name}" (stock OR shares OR results OR earnings OR order OR contract) India']
     collected, seen = [], set()
+    succeeded=attempted=0
     import xml.etree.ElementTree as ET
     for query in queries[:query_limit]:
         if not TARGETED_RSS.allow():break
+        attempted+=1
         url = "https://news.google.com/rss/search?q=" + quote_plus(query + " when:14d") + "&hl=en-IN&gl=IN&ceid=IN:en"
         try:
             import requests
             response = requests.get(url, headers={"User-Agent": "Mozilla/5.0 (compatible; MarketPilotResearch/3.0)"}, timeout=12)
             response.raise_for_status()
             root = ET.fromstring(response.content)
-            TARGETED_RSS.success()
+            if root.tag.rsplit("}",1)[-1].lower()!="rss":raise ValueError("Non-RSS response")
+            TARGETED_RSS.success();succeeded+=1
             for item in root.findall(".//item"):
                 title = (item.findtext("title") or "").strip()
                 link = (item.findtext("link") or "").strip()
@@ -157,7 +177,7 @@ def fetch_comprehensive_news(symbol: str, company_name: str = "", limit: int = 2
         except Exception:
             return 0
     collected.sort(key=pub_key, reverse=True)
-    return corroboration(collected)[:limit]
+    return NewsFetchResult(corroboration(collected)[:limit],succeeded,attempted)
 
 def rule_news_assessment(items):
     if not items:
@@ -383,9 +403,10 @@ def analyze_stock(symbol, exchange, period, interval, mode, market_filter="UNKNO
             try:
                 daily = daily_override.copy() if daily_override is not None else history_provider(ticker, "6mo", "1d")
                 if len(daily) >= 55:
-                    daily = add_indicators(daily)
-                    d = daily.iloc[-1]
-                    daily_confirmation = "BULLISH" if d["Close"] > d["EMA20"] > d["EMA50"] else "NOT BULLISH"
+                    dc=daily["Close"]
+                    # Exactly the same EMA formulas as add_indicators; no
+                    # unneeded ATR, ADX, Supertrend, VWAP or Fibonacci pass.
+                    daily_confirmation = "BULLISH" if dc.iloc[-1]>dc.ewm(span=20,adjust=False).mean().iloc[-1]>dc.ewm(span=50,adjust=False).mean().iloc[-1] else "NOT BULLISH"
                 else:
                     daily_confirmation = "UNAVAILABLE"
             except Exception:

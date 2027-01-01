@@ -154,7 +154,7 @@ def require_owner_access(st, verifier, limiter_factory):
         key in st.session_state for key in ("kite_access_token","mp_research_backup","mp_v46_export","mp_saved_export")
     ):
         clear_private_session(st)
-    st.title("MarketPilot V4.9.1 · Private")
+    st.title("MarketPilot V4.9.2 · Private")
     if parse_verifier(verifier) is None:
         st.warning("Private access is not configured. Contact the app owner.")
         st.stop()

@@ -61,6 +61,15 @@ class DiskCache:
         if not found: return None
         try: return pd.read_json(io.StringIO(found[0]),orient="split",convert_dates=False)
         except (ValueError,TypeError): return None
+    def latest_history(self,account,identity,interval):
+        """Latest exact instrument/interval raw cache; no cross-exchange reuse."""
+        prefix=json.dumps([scope(account),identity,interval],separators=(",",":"))[:-1]+","
+        try:
+            with self.history_db() as db:
+                row=db.execute("SELECT payload FROM objects WHERE kind='history' AND substr(key,1,?)=? ORDER BY saved DESC LIMIT 1",(len(prefix),prefix)).fetchone()
+            if row:return pd.read_json(io.StringIO(row[0]),orient="split",convert_dates=False)
+        except (OSError,sqlite3.Error,ValueError,TypeError):pass
+        return None
     def save_report(self,key,mode,frame,shortlist):
         payload=json.dumps({"frame":frame.to_json(orient="split",date_format="iso"),
                             "shortlist":shortlist.to_json(orient="split",date_format="iso")})

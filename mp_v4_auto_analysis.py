@@ -96,7 +96,7 @@ def score_row(tech,research,now,holding=False):
     full=all(states[p]=="READY" for p in PARTS) and v4["Coverage"]>=70 and v3["Coverage"]>=80 and f.get("Financial Model")!="UNKNOWN" and ((number(s.get("Coverage")) or 0) if s.get("Coverage") is not None else 100)>=100
     technical=number(tech.get("Score"))
     rankable=technical is not None and 0<=technical<=10 and v4["Earned Points"] is not None
-    full=full and rankable
+    full=full and rankable and not n.get("Targeted Check Pending") and not n.get("Targeted Source Unavailable")
     missing=[p.title()+": "+state for p,state in states.items() if state!="READY"]
     if not rankable:missing.insert(0,"Technical: INVALID / UNAVAILABLE")
     raw_f=(research.get("fundamental") or {}).get("value") or {}
@@ -113,6 +113,8 @@ def score_row(tech,research,now,holding=False):
     technical_missing=[k for k in ("RSI","ADX","ATR","RVOL","EMA20","EMA50") if number(tech.get(k)) is None]
     if technical_missing:missing.append("Technical indicators: "+", ".join(technical_missing))
     raw_n=(research.get("news") or {}).get("value") or {}
+    if raw_n.get("Targeted Check Pending"):missing.append("News: targeted check pending (archive and broad-feed evidence only)")
+    if raw_n.get("Targeted Source Unavailable"):missing.append("News: targeted source unavailable; cached/broad evidence only")
     if states["news"]!="READY" and raw_n.get("Method"):missing.append("News reason: "+str(raw_n["Method"]))
     if states["news"]=="READY" and not n.get("Latest Publication"):missing.append("News publication timestamp")
     if states["sector"]=="READY" and s.get("Coverage")==50:missing.append("Sector benchmark unavailable; broad-market relative-strength proxy (50% factor coverage)")
@@ -138,7 +140,7 @@ def score_row(tech,research,now,holding=False):
     fm=f.get("Metrics") or {}
     return {"Technical /10":tech.get("Score"),"V3 Integrated /100":v3["Score"],"V3 Coverage %":v3["Coverage"],
             "V3 Signal":v3["Signal"],"Fundamental /10":f.get("Score"),"Fundamental Coverage %":f.get("Coverage"),
-            "News /10":n.get("Score"),"News Sentiment":n.get("Label"),"News Confidence %":n.get("Confidence"),
+            "News /10":n.get("Score"),"News Sentiment":n.get("Label"),"News Confidence %":n.get("Confidence"),"News Coverage Method":raw_n.get("News Coverage Method","UNAVAILABLE"),
             "Sector /10":s.get("Score"),"Sector Coverage %":s.get("Coverage",100 if s.get("Available") else 0),"Sector":s.get("Sector"),"AI Consistency /10":v4["AI"]["Score"],
             "Common Score /100":v4["Score"],"Data Coverage %":v4["Coverage"],
             "Rank Score /100":v4["Earned Points"] if rankable else None,"Rank Status":"FULL" if full else "PARTIAL / RESEARCH ONLY" if rankable else "UNRANKED",
@@ -174,7 +176,8 @@ class AutoAnalysisRun:
         self.items={int(r["instrument_token"]):{"Exchange":str(r["exchange"]),"Symbol":str(r["tradingsymbol"]),
                       "Name":str(r.get("name") or r["tradingsymbol"]),"Exchange Code":str(r.get("exchange_token") or ""),"ISIN":str(r.get("isin") or ""),"Official Sector":str(r.get("official_sector") or "") if pd.notna(r.get("official_sector")) else "",
                       "Official Name":str(r.get("official_company_name") or "") if pd.notna(r.get("official_company_name")) else "",
-                      "Classification Source":str(r.get("classification_source") or "") if pd.notna(r.get("classification_source")) else ""}
+                      "Classification Source":str(r.get("classification_source") or "") if pd.notna(r.get("classification_source")) else "",
+                      "Instrument Series":str(r.get("instrument_series") or "EQ"),"Intraday Eligible":bool(r.get("intraday_eligible",True))}
                     for r in subscribed.to_dict("records")}
         for item in self.items.values():
             if not item["ISIN"] or item["ISIN"].lower()=="nan":
@@ -195,11 +198,11 @@ class AutoAnalysisRun:
         self.exchange_sources=ExchangeSources(cache,self.items,self.stop_event) if cache is not None else None
         self.replay_stats={};self.replay_claimed=set();self.replay_action_seen=set();self.validation_claimed=set()
         self.history={}; self.history_retry={}; self.history_errors={}; self.index_history={}; self.index_tokens={}
-        self.tech={}; self.tech_errors={}; self.research={}; self.research_claimed=set(); self.research_errors={}
+        self.tech={}; self.tech_errors={}; self.research={}; self.research_claimed=set(); self.research_part_claimed=set(); self.news_targeted=set(); self.research_errors={}
         self.rows={}; self.archive={}; self.broad={}; self.broad_day=None; self._running_since=self.now()
     def start(self):
         for name,fn in (("history",self._history_loop),("technical",self._technical_loop),
-                        ("research-1",lambda:self._research_loop(prefer_sector=True)),("research-2",self._research_loop),("sources",self._source_loop),("validation",self._validation_loop)):
+                        ("fundamental",lambda:self._research_loop(only_part="fundamental")),("news",lambda:self._research_loop(only_part="news")),("sector",lambda:self._research_loop(only_part="sector")),("sources",self._source_loop),("validation",self._validation_loop)):
             t=Thread(target=fn,name="MarketPilot-"+name,daemon=True); self.threads.append(t); t.start()
     def _source_loop(self):
         if self.exchange_sources is None:return
@@ -223,7 +226,8 @@ class AutoAnalysisRun:
         """Attempted coverage, not a claim every source is available."""
         with self.lock:
             return all((t in self.history or t in self.history_errors)
-                       and all(p in self.research.get(t,{}) for p in PARTS) for t in self.tokens)
+                       and all(p in self.research.get(t,{}) for p in PARTS)
+                       and (getattr(self,"simple_research",False) or not (self.research.get(t,{}).get("news",{}).get("value") or {}).get("Targeted Check Pending")) for t in self.tokens)
     def _resolve_archived(self,token,h,now):
         """Validation is auxiliary: never delay publication of a warmed stock."""
         item=self.items[token]
@@ -315,7 +319,9 @@ class AutoAnalysisRun:
                 cached=clean_history(cached)
                 cached=cached.loc[cached.index.date<=session.day]
                 if len(cached)>=60 and cached.index[-1].date()==session.day:return cached
-        f=self._fetch(token,420,"day")
+        from mp_v47_cache import extend_daily
+        f=extend_daily(self,token,identity,session,now) if ckey else None
+        if f is None:f=self._fetch(token,420,"day")
         if f.empty:return f
         f=f.loc[f.index.date<now.date()]
         if ckey and len(f)>=60 and f.index[-1].date()==session.day:self.cache.save_history(ckey,f)
@@ -356,7 +362,7 @@ class AutoAnalysisRun:
                 with self.lock: self.broad[ex]="UNKNOWN"
         self.broad_day=now.date()
     def _history_loop(self):
-        cursor=0
+        cursor=0;warmed_since_repair=0;simple_round=0;fresh_bucket=None;fresh_pool=set()
         while not self.stop_event.is_set():
             active,now,ticks=self._active()
             if not active:
@@ -364,10 +370,24 @@ class AutoAnalysisRun:
             if not getattr(self,"stable_research",False) and not any(evaluate_tick(ticks.get(t),now)["trade_fresh"] for t in self.tokens):
                 self.stop_event.wait(1); continue
             self._broad_for_day(now)
+            if getattr(self,"stable_research",False) and self.mode=="Intraday" and warmed_since_repair>=12:
+                self._catch_up(now,priority_only=True);warmed_since_repair=0
             found=False
-            for _ in self.tokens:
+            sequence=self.tokens
+            # First warm the freshest tradable listings where possible.
+            # Every eighth request retains round-robin fairness for quiet stocks.
+            if getattr(self,"simple_research",False) and ticks and simple_round%8!=7:
+                bucket=int(now.timestamp())//5
+                if bucket!=fresh_bucket:
+                    fresh_bucket=bucket;fresh_pool={t for t in self.tokens if evaluate_tick(ticks.get(t),now)["trade_fresh"]}
+                with self.lock:
+                    pending=[t for t in self.tokens if not (self.history.get(t) and self.history[t]["day"]==now.date() and (self.mode=="Swing" or len(self.history[t].get("intraday",()))>=60)) and not (self.history_retry.get(t) and now<self.history_retry[t])]
+                fresh=[t for t in pending if t in fresh_pool]
+                if fresh:sequence=fresh
+            simple_round+=1
+            for _ in sequence:
                 if self.stop_event.is_set(): return
-                token=self.tokens[cursor%len(self.tokens)]; cursor+=1
+                token=sequence[cursor%len(sequence)]; cursor+=1
                 with self.lock:
                     old=self.history.get(token); retry=self.history_retry.get(token)
                 if old and old["day"]==now.date() and (self.mode=="Swing" or len(old["intraday"])>=60): continue
@@ -384,9 +404,10 @@ class AutoAnalysisRun:
                         requested_at=self.now()
                         intraday=warm_intraday(self,token,requested_at,"15minute",90 if self.cache is not None else 14)
                         if len(intraday)<60: raise ValueError("Intraday warm-up requires 60 completed candles")
-                        try:
-                            five=warm_intraday(self,token,requested_at,"5minute",7)
-                        except Exception:five=pd.DataFrame()
+                        if not getattr(self,"stable_research",False):
+                            try:
+                                five=warm_intraday(self,token,requested_at,"5minute",7)
+                            except Exception:five=pd.DataFrame()
                     item=self.items[token]
                     if old and old["day"]==now.date() and old.get("factors"):
                         action=old["factors"].get("Corporate Action Status","UNVERIFIED PRICE BASIS")
@@ -401,6 +422,7 @@ class AutoAnalysisRun:
                     with self.lock:
                         self.history[token]={"day":now.date(),"daily":daily,"intraday":intraday,"five":five,"factors":factors}
                         self.history_errors.pop(token,None); self.history_retry.pop(token,None)
+                    warmed_since_repair+=1
                 except Exception as exc:
                     with self.lock:
                         self.history_errors[token]=f"{type(exc).__name__}: {exc}"[:150]
@@ -563,7 +585,11 @@ class AutoAnalysisRun:
                         self._publish(token,stamp)
             self.cache_primed=True
 
-    def _select_research(self,now,ticks,prefer_sector=False):
+    def _select_research(self,now,ticks,prefer_sector=False,only_part=None):
+        # The production workers own independent factors. A slow source never
+        # claims an entire listing or blocks a different factor.
+        if only_part:
+            return self._select_lane(now,only_part)
         with self.lock:
             candidates=[]
             # Reserve one of the two workers for ordinary universe coverage
@@ -609,19 +635,54 @@ class AutoAnalysisRun:
             self.research_claimed.add(token)
             if part!="sector":self.company_claimed.add((company_id(self.items[token]),part))
             return token,part
+    def _select_lane(self,now,part):
+        with self.lock:
+            candidates=[]
+            alerts=getattr(self,"urgent_alerts",{})
+            for pos,token in enumerate(self.tokens):
+                item=self.items[token];identity=(company_id(item),part)
+                if (token,part) in self.research_part_claimed or part!="sector" and identity in self.company_claimed:continue
+                if part=="sector" and token not in self.history and token not in self.history_errors:continue
+                entry=self.research.get(token,{}).get(part)
+                alert=alerts.get(token,{})
+                urgent=part=="news" and alert.get("pending") and now<pd.Timestamp(alert["until"])
+                if urgent and now<getattr(self,"urgent_news_retry",{}).get(token,now):continue
+                simple=getattr(self,"simple_research",False)
+                buy_candidate=self.rows.get(token,{}).get("Recommendation") in {"BUY WATCH","STRONG BUY"}
+                target_due=part=="news" and entry is not None and (identity not in self.news_targeted or bool(entry.get("value",{}).get("Targeted Check Pending"))) and (not simple or buy_candidate)
+                if not urgent and not target_due and entry and now<entry["expires"]:continue
+                cached=self.company_cache.get(identity)
+                if part=="news" and cached and any(pd.Timestamp(h["Published UTC"])>pd.Timestamp(cached["retrieved"]) for h in getattr(self,"bulk_headlines",{}).get(token,[]) if h.get("Published UTC")):
+                    cached=None
+                if part!="sector" and not urgent and cached and now<cached["expires"] and event_allows(cached,alert,part,now) and (not target_due or not cached.get("value",{}).get("Targeted Check Pending") and identity in self.news_targeted):
+                    self._install_research_entry(token,part,cached,now);self._publish(token,now)
+                    continue
+                # Sweep the universe's local news evidence before doing per-stock
+                # HTTP lookups; urgent events always outrank either pass.
+                priority=0 if urgent else 1 if simple and buy_candidate and (entry is None or target_due) else 2 if simple and entry is None else 1 if entry is None else 2 if target_due else 3
+                candidate=bool(self.tech.get(token,{}).get("Signal")=="BUY SETUP")
+                candidates.append((priority,not candidate if priority==2 else False,entry["expires"] if priority==3 and entry else self._running_since,pos,token))
+            if not candidates:return None
+            token=min(candidates)[-1]
+            self.research_part_claimed.add((token,part));self.research_claimed.add(token)
+            if part!="sector":self.company_claimed.add((company_id(self.items[token]),part))
+            return token,part
+
     def _research_ready(self,active,now,ticks):
         return active and any(evaluate_tick(ticks.get(t),now)["trade_fresh"] for t in self.tokens)
-    def _research_loop(self,prefer_sector=False):
+    def _research_loop(self,prefer_sector=False,only_part=None):
         while not self.stop_event.is_set():
             active,now,ticks=self._active()
             if not self._research_ready(active,now,ticks):
                 self.stop_event.wait(2); continue
-            try:self._prime_cached_fundamentals(now)
+            try:
+                if only_part in (None,"fundamental"):self._prime_cached_fundamentals(now)
+                if only_part=="news" and hasattr(self,"_prime_news_journal"):self._prime_news_journal(now)
             except Exception:
                 # The existing per-item cache/provider path is still available.
-                self.cache_primed=True
+                if only_part in (None,"fundamental"):self.cache_primed=True
             now=self.now()
-            chosen=self._select_research(now,ticks,prefer_sector=prefer_sector)
+            chosen=self._select_research(now,ticks,prefer_sector=prefer_sector,only_part=only_part)
             if chosen is None:
                 self.stop_event.wait(2); continue
             token,part=chosen
@@ -631,6 +692,11 @@ class AutoAnalysisRun:
                 first=part not in self.research.get(token,{})
             item=self.items[token]; symbol=item["Symbol"]; exchange=item["Exchange"]
             ticker=symbol+(".NS" if exchange=="NSE" else ".BO")
+            simple=getattr(self,"simple_research",False)
+            if simple and exchange=="NSE":
+                from mp_v51_identity import symbol_root
+                ticker=symbol_root(symbol)+".NS"
+            local_news=bool(part=="news" and only_part=="news" and not claimed_event.get("pending") and ((self.rows.get(token,{}).get("Recommendation") not in {"BUY WATCH","STRONG BUY"}) if simple else first and (company_id(item),part) not in self.news_targeted))
             cached=None
             if first and part=="fundamental":
                 # Both research workers share a single bounded cache retrieval.
@@ -653,19 +719,29 @@ class AutoAnalysisRun:
                 elif part=="news":
                     with self.lock:
                         f=self.research.get(token,{}).get("fundamental",{}).get("value",{})
-                    company=(f.get("Profile") or {}).get("shortName") or item["Name"] or symbol
-                    headlines=core.fetch_comprehensive_news(symbol,company,limit=24,query_limit=2)
-                    with self.lock:headlines=list(getattr(self,"bulk_headlines",{}).get(token,[]))+headlines
-                    if self.exchange_sources:
+                    company=(item.get("Official Name") or item.get("Name") or symbol) if simple else (f.get("Profile") or {}).get("shortName") or item["Name"] or symbol
+                    # Local journal + broad-feed sweep is immediate, and does
+                    # not replace the bounded per-company targeted research.
+                    targeted=[] if local_news else core.fetch_comprehensive_news(symbol,company,limit=24,query_limit=1 if only_part=="news" else 2)
+                    targeted_unavailable=not local_news and getattr(targeted,"succeeded",1 if targeted else 0)==0
+                    with self.lock:headlines=list(getattr(self,"bulk_headlines",{}).get(token,[]))+targeted
+                    if self.exchange_sources and not local_news:
                         action_rows=self.exchange_sources.bse_actions(item,now)
                         if action_rows and token not in self.replay_action_seen:
                             with self.lock:
                                 self.replay_action_seen.add(token);self.replay_claimed.discard(token)
                     event,events=event_assessment(item,now,self.exchange_sources)
-                    value=news_assessment(headlines,now,company,symbol,events,mode=self.mode)
+                    value=news_assessment(headlines,now,company,symbol,events,mode=self.mode,allow_model=not local_news and (not simple or os.getenv("MP_SIMPLE_FINBERT","0")=="1"),**({"strict_identity":True,"identity_names":(item.get("Official Name"),item.get("Name"))} if simple else {}))
                     value.update(event)
+                    if simple:value["Identity Policy"]="STRICT_V51"
+                    if simple:
+                        from mp_v51_identity import identity_match
+                        headlines=[h for h in headlines if identity_match(h.get("title"),company,symbol,(item.get("Official Name"),item.get("Name")))]
                     value["Sources"]="; ".join(sorted({str(x.get("source","")) for x in headlines if x.get("source")}))
                     value["Headlines"]=headlines
+                    value["Targeted Check Pending"]=local_news
+                    value["Targeted Source Unavailable"]=targeted_unavailable
+                    value["News Coverage Method"]="JOURNAL + BULK / TARGETED PENDING" if local_news else "TARGETED SOURCE UNAVAILABLE / LOCAL EVIDENCE" if targeted_unavailable else "JOURNAL + BULK + TARGETED RSS RESPONSE"
                 else:
                     with self.lock: f=self.research.get(token,{}).get("fundamental",{}).get("value",{})
                     sector=(f.get("Profile") or {}).get("sector") or item.get("Official Sector","")
@@ -679,14 +755,18 @@ class AutoAnalysisRun:
             except Exception as exc:
                 value={"Available":False,"Score":None,"Coverage":0}
                 available=False
+                if local_news:value["Targeted Check Pending"]=True
+                elif part=="news":value["Targeted Source Unavailable"]=True
                 with self.lock: self.research_errors[(token,part)]=type(exc).__name__
             done=self.now()
             if not cached and part=="fundamental" and not value.get("Retrieved UTC"):value["Retrieved UTC"]=done.isoformat()
             with self.lock:
-                self.research_claimed.discard(token)
+                self.research_part_claimed.discard((token,part))
+                if not any(t==token for t,p in self.research_part_claimed):self.research_claimed.discard(token)
+                if part=="news" and not local_news:self.news_targeted.add((company_id(item),part))
                 self.company_claimed.discard((company_id(item),part))
                 if self.stop_event.is_set(): return
-                saved=cached or {"value":value,"expires":done+timedelta(seconds=(getattr(self,"news_ttl",TTL[part]) if part=="news" else TTL[part]) if available else RETRY),"retrieved":done}
+                saved=cached or {"value":value,"expires":done+timedelta(seconds=(getattr(self,"news_ttl",TTL[part]) if part=="news" else TTL[part]) if (available or simple and part=="news" and not value.get("Targeted Source Unavailable")) and not value.get("Targeted Source Unavailable") else (900 if simple else RETRY)),"retrieved":done}
                 newer=getattr(self,"urgent_alerts",{}).get(token,{})
                 superseded=bool(newer.get("id")!=claimed_id and newer and not event_allows({**saved,"retrieved":now},newer,part,done))
                 if superseded:saved={**saved,"expires":done}
@@ -695,9 +775,12 @@ class AutoAnalysisRun:
                 self._publish(token,done)
             if not cached and not superseded and available and part=="fundamental":
                 save_factor(self.cache,self.api_key,company_id(item),part,self.mode,saved)
-            # News is deliberately refreshed on restart: it is event-sensitive.
-            if part=="news" and hasattr(self,"_urgent_news_done"):
-                try:self._urgent_news_done(token,claimed_id,done,value)
+            # Save only actually successful target-RSS evidence, not local-only
+            # or failed requests. Absolute retrieval TTL is preserved on restart.
+            if part=="news" and not local_news and not superseded and available and not value.get("Targeted Source Unavailable") and value.get("News Coverage Method")=="JOURNAL + BULK + TARGETED RSS RESPONSE":
+                save_factor(self.cache,self.api_key+("|v51-news" if simple else ""),company_id(item),part,self.mode,saved)
+            if part=="news" and hasattr(self,"_urgent_news_done") and not local_news:
+                try:self._urgent_news_done(token,claimed_id,done,{**value,"Available":False} if value.get("Targeted Source Unavailable") else value)
                 except Exception:pass
     def score_archive(self):
         """Latest previously valid Swing scores, explicitly for historical use only."""
@@ -821,13 +904,17 @@ class AutoAnalysisRun:
         return self.enrich_report(frame.drop(columns=["_rankable"]))
 
 class AutoAnalysisController:
-    def __init__(self):
-        self.lock=RLock(); self.run=None
+    def __init__(self,simple=False):
+        self.lock=RLock(); self.run=None;self.simple=simple
     def start(self,manager,key,access,subscribed,master,mode,calendar=normal_open,aliases=None,post=False,cache=None,now_fn=clock):
         with self.lock:
             old=self.run
             if old: old.stop()
-            if post:
+            if self.simple:
+                from mp_v50_simple import SimplePostRun,SimpleLiveRun
+                cls=SimplePostRun if post else SimpleLiveRun
+                new=cls(manager,key,access,subscribed,master,mode,calendar,aliases,now_fn=now_fn,cache=cache)
+            elif post:
                 from mp_v43_stable import StablePostRun
                 new=StablePostRun(manager,key,access,subscribed,master,mode,calendar,aliases,now_fn=now_fn,cache=cache)
             else:
@@ -838,8 +925,14 @@ class AutoAnalysisController:
             # only for the same authenticated session and subscribed tokens.
             if old and old.access==access and old.api_key==key:
                 with old.lock:
-                    if type(new)==type(old) and not post:
+                    if type(new)==type(old) and new.mode==old.mode and not post:
                         new.history={t:h for t,h in old.history.items() if t in new.items and old.items.get(t)==new.items[t]}
+                    elif self.simple and not post and not getattr(old,"is_post",False):
+                        for t,h in old.history.items():
+                            if t not in new.items or old.items.get(t)!=new.items[t] or h.get("day")!=new.now().date():continue
+                            daily=h.get("daily")
+                            if daily is None or daily.empty:continue
+                            new.history[t]={**h,"intraday":pd.DataFrame(),"five":pd.DataFrame()}
                     new.research={t:{p:e for p,e in v.items() if p=="fundamental" or p=="news" and new.mode==old.mode or p=="sector" and type(new)==type(old) and new.mode==old.mode and not post}
                                   for t,v in old.research.items() if t in new.items and old.items.get(t)==new.items.get(t)}
                     new.archive={t:dict(v) for t,v in old.archive.items() if t in new.items and old.items.get(t)==new.items[t]}

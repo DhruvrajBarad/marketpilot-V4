@@ -50,7 +50,12 @@ def build_universe(master,nse_members,bse_members,nse_metadata=None,bse_metadata
     m["instrument_token"]=pd.to_numeric(m["instrument_token"],errors="coerce")
     m=m.loc[m.instrument_token.notna() & m.instrument_token.gt(0) & (m.instrument_token%1==0)].copy()
     m.instrument_token=m.instrument_token.astype("int64")
-    if "instrument_type" in m: m=m.loc[m.instrument_type.astype(str).str.upper().eq("EQ")]
+    from mp_v51_identity import series_of, symbol_root, NSE_SUFFIXES, DELIVERY_ONLY, name_phrase
+    if "instrument_type" in m:
+        typ=m.instrument_type.astype(str).str.upper()
+        # Some master feeds name REIT/InvIT units explicitly instead of EQ.
+        units=m.exchange.eq("NSE") & m.tradingsymbol.map(series_of).isin({"RR","RT","IV","ID"}) & typ.isin({"REIT","INVIT"})
+        m=m.loc[typ.eq("EQ")|units]
     if "segment" in m: m=m.loc[~m.segment.astype(str).str.upper().eq("INDICES")]
     m=m.drop_duplicates(["exchange","tradingsymbol","instrument_token"]).reset_index(drop=True)
     nse_metadata=nse_metadata or {};bse_metadata=bse_metadata or {};aliases=aliases or {}
@@ -88,17 +93,40 @@ def build_universe(master,nse_members,bse_members,nse_metadata=None,bse_metadata
             mismatch=any(t in conflicts or (wanted_isin and verified_isin(r.get("isin")) and wanted_isin!=verified_isin(r.get("isin"))) for t,r in candidates.items())
             if mismatch:candidates={}
             explicit=aliases.get(exchange+":"+code)
+            mapping_method="EXACT SYMBOL / CODE"
             if not candidates and wanted_isin:
                 candidates={t:r for t,r in master_isins.get((exchange,wanted_isin),{}).items() if t not in conflicts}
+                if candidates:mapping_method="BROKER MASTER ISIN"
             if not candidates and not mismatch and isinstance(explicit,str) and explicit.startswith(exchange+":"):
                 candidates={t:r for t,r in lookup.get((exchange,explicit.split(":",1)[1]),{}).items() if t not in conflicts and (not wanted_isin or not verified_isin(r.get("isin")) or wanted_isin==verified_isin(r.get("isin")))}
-            entry={"Exchange":exchange,"Constituent":code,"Symbol":code,"Token":None,
+                if candidates:mapping_method="EXPLICIT ALIAS"
+            if not candidates and not mismatch and exchange=="NSE":
+                # Official Nifty list uses unsuffixed symbols; Kite may list the
+                # current NSE cash-market series (e.g. RR, BE). Require one
+                # exact root, allowed security series and compatible evidence.
+                series_candidates={}
+                for suffix in NSE_SUFFIXES:
+                    for token,row in lookup.get((exchange,code+"-"+suffix),{}).items():
+                        if token in conflicts:continue
+                        raw_isin=verified_isin(row.get("isin"))
+                        if wanted_isin and raw_isin and wanted_isin!=raw_isin:continue
+                        exact_name=name_phrase(constituent.get("shortName")) and name_phrase(constituent.get("shortName"))==name_phrase(row.get("name"))
+                        same_isin=bool(wanted_isin and raw_isin==wanted_isin)
+                        # BE/BZ also contain rights entitlements; require identity
+                        # confirmation rather than accepting the suffix alone.
+                        if suffix in {"BE","BZ"} and not (same_isin or exact_name):continue
+                        series_candidates[token]=row
+                if series_candidates:candidates=series_candidates;mapping_method="EXACT NSE CASH SERIES"
+            entry={"Exchange":exchange,"Constituent":code,"Symbol":code,"Token":None,"Mapping Method":"UNAVAILABLE","Instrument Series":None,"Intraday Eligible":False,
                    "Mapping Status":"MAPPING_ERROR: ISIN CONFLICT" if mismatch else "MAPPING_ERROR: NOT FOUND"}
             if len(candidates)==1:
                 token,row=next(iter(candidates.items()))
-                if constituent and wanted_isin and verified_isin(row.get("isin"))==wanted_isin:
-                    row={**row,"official_sector":constituent.get("sector") or row.get("official_sector"),"official_company_name":constituent.get("shortName") or row.get("official_company_name"),"classification_source":constituent.get("classification_source") or row.get("classification_source")}
-                entry.update(Symbol=row["tradingsymbol"],Token=token,**{"Mapping Status":"MAPPED"})
+                if constituent and wanted_isin and (verified_isin(row.get("isin"))==wanted_isin or mapping_method=="EXACT NSE CASH SERIES" and not verified_isin(row.get("isin"))):
+                    row={**row,"isin":wanted_isin,"official_sector":constituent.get("sector") or row.get("official_sector"),"official_company_name":constituent.get("shortName") or row.get("official_company_name"),"classification_source":constituent.get("classification_source") or row.get("classification_source")}
+                series=series_of(row["tradingsymbol"]) if exchange=="NSE" else "EQ"
+                eligible=series not in DELIVERY_ONLY
+                row={**row,"instrument_series":series,"intraday_eligible":eligible}
+                entry.update(Symbol=row["tradingsymbol"],Token=token,**{"Mapping Status":"MAPPED","Mapping Method":mapping_method,"Instrument Series":series,"Intraday Eligible":eligible})
                 selected.setdefault(token,[]).append((entry,row))
             elif candidates: entry["Mapping Status"]="MAPPING_ERROR: AMBIGUOUS"
             entries.append(entry)
@@ -106,7 +134,7 @@ def build_universe(master,nse_members,bse_members,nse_metadata=None,bse_metadata
     mapped=[]
     for token,matches in selected.items():
         if len(matches)!=1:
-            for entry,_ in matches: entry.update(Token=None,**{"Mapping Status":"MAPPING_ERROR: DUPLICATE TOKEN"})
+            for entry,_ in matches: entry.update(Token=None,**{"Mapping Status":"MAPPING_ERROR: DUPLICATE TOKEN","Mapping Method":"UNAVAILABLE","Intraday Eligible":False})
         else: mapped.append(matches[0][1])
     inventory=pd.DataFrame(entries)
     inventory["Token"]=pd.array(inventory["Token"],dtype="Int64")
@@ -251,7 +279,7 @@ class OneClickReport:
             try:
                 from mp_v48_calibration import capture_frame
                 if not run.stop_event.is_set():
-                    capture_frame(run,frame,run.now())
+                    if not getattr(run,"simple_research",False):capture_frame(run,frame,run.now())
                     if hasattr(run.calibration,"capture_research"):run.calibration.capture_research(run,frame,run.now())
                     run.calibration_capture_error=None
             except Exception as exc:run.calibration_capture_error=type(exc).__name__  # retry on next checkpoint

@@ -37,7 +37,7 @@ class PostMarketRun(AutoAnalysisRun):
         self.session=session_for(self.open,self.now())
         self.revision=0
     def start(self):
-        for name,fn in (("post-history",self._history_loop),("post-research-1",lambda:self._research_loop(prefer_sector=True)),("post-research-2",self._research_loop),("sources",self._source_loop),("validation",self._validation_loop)):
+        for name,fn in (("post-history",self._history_loop),("post-fundamental",lambda:self._research_loop(only_part="fundamental")),("post-news",lambda:self._research_loop(only_part="news")),("post-sector",lambda:self._research_loop(only_part="sector")),("sources",self._source_loop),("validation",self._validation_loop)):
             t=Thread(target=fn,name="MarketPilot-"+name,daemon=True);self.threads.append(t);t.start()
     def _active(self):
         now=self.now()
@@ -64,7 +64,9 @@ class PostMarketRun(AutoAnalysisRun):
             if raw is not None:
                 f=completed_bars(raw,self.session,interval)
                 if self._session_complete(f,interval): return f
-        f=completed_bars(self._fetch(token,days,interval),self.session,interval)
+        from mp_v47_cache import extend_daily
+        delta=extend_daily(self,token,identity,self.session,self.now()) if ckey and interval=="day" else None
+        f=completed_bars(delta if delta is not None else self._fetch(token,days,interval),self.session,interval)
         if not self._session_complete(f,interval):
             raise ValueError(f"{interval}: latest completed session candle unavailable ({self.session.day})")
         if ckey and self.now()>=self.session.end+timedelta(minutes=2): self.cache.save_history(ckey,f)

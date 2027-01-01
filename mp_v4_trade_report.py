@@ -12,7 +12,7 @@ BUY_ACTIONS={"STRONG BUY","BUY WATCH"}
 SHORTLIST_COLUMNS=[
     "Exchange","Symbol","LTP","Recommendation","Buy Price","Target Price 1","Target Price 2",
     "Stop Loss 1","Stop Loss 2","Setup Status","Entry Status","Risk Alert","News Alert","News Published IST","News Alert State","Research Price","Research scored at","Last Candle Time","Trailing Reference","Opening Gap %","LTP Type","Trading Date","Session End IST","Last Trade IST","Report IST","Mode","V4 Score /100",
-    "Risk / Share (SL2)","R:R T1","R:R T2","Plan Status",
+    "Risk / Share (SL2)","R:R T1","R:R T2","Plan Status","Data Coverage %","Rank Status","Points breakdown","Missing Parameters",
     "Entry Low","Entry High","Data Confidence /100","Trade Confirmation","Liquidity Status","Event Risk",
     "Risk Adjusted Momentum","RVOL","Level Status","Historical Sample Size","Historical T1 Hit %","Historical T2 Hit %",
     "Historical SL1 Hit %","Historical SL2 Hit %","Validation Status","Target Method",
@@ -86,20 +86,26 @@ def build_shortlist(frame,mode,now,post=False):
     if frame is None or frame.empty or not wanted.issubset(frame.columns):
         return pd.DataFrame(columns=SHORTLIST_COLUMNS)
     stable=frame.get("Research Engine",pd.Series("",index=frame.index)).isin(["V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH"])
-    mask=(frame["Mode"].eq(mode)&(frame["Feed Status"].eq("HISTORICAL" if post else "LIVE")|stable)&frame["Analysis Status"].eq("COMPLETE")&
+    simple=frame.get("Research Engine",pd.Series("",index=frame.index)).eq("V5 SIMPLE")
+    strict=frame["Feed Status"].eq("HISTORICAL" if post else "LIVE")
+    v5=simple & strict & (frame["Analysis Status"].eq("COMPLETE") | (frame["Analysis Status"].eq("PARTIAL RESEARCH") & frame["Recommendation"].eq("BUY WATCH")))
+    mask=(frame["Mode"].eq(mode)&(frame["Feed Status"].eq("HISTORICAL" if post else "LIVE")|stable)&(frame["Analysis Status"].eq("COMPLETE") & ~simple | v5)&
           frame.Rank.notna()&frame["Recommendation"].isin(BUY_ACTIONS))
     candidates=frame.loc[mask].sort_values("Rank",kind="stable")
     rows=[]
     for row in candidates.to_dict("records"):
         ltp=number(row.get("LTP")); score=number(row.get("Common Score /100"))
         is_stable=row.get("Research Engine") in {"V4.3 COMPLETED RESEARCH","V4.4 COMPLETED RESEARCH"}
+        is_simple=row.get("Research Engine")=="V5 SIMPLE"
+        if is_simple and (row.get("Risk Alert") or "BLOCKED" in str(row.get("Entry Status"))):continue
         if ((post or not is_stable) and (ltp is None or ltp<=0)) or score is None or not 0<=score<=100: continue
         if not post and not all(within_window(age_seconds(now,row.get(name))) for name in ("Last Trade Time","Last Tick Time","Receive Time")):
             if not is_stable:continue
             ltp=None;row["LTP"]=None;row["Entry Status"]="WAITING FOR FRESH TICK"
         if post and (row.get("Report Type")!="POST MARKET" or not row.get("Trading Date") or not row.get("Session End IST")): continue
         plan=plan_for_row(row)
-        if is_stable and plan.get("Buy Price") is not None:plan["Plan Status"]=row.get("Entry Status","RESEARCH ONLY")
+        if is_simple and plan.get("Buy Price") is None:continue
+        if (is_stable or is_simple) and plan.get("Buy Price") is not None:plan["Plan Status"]=row.get("Entry Status","RESEARCH ONLY")
         if post and plan.get("Buy Price") is not None:
             plan["Plan Status"]="POST MARKET WATCHLIST — revalidate next session"
         rows.append({"Exchange":row["Exchange"],"Symbol":row["Symbol"],"LTP":ltp,

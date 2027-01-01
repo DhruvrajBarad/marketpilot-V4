@@ -147,9 +147,19 @@ def validate_shadow_record(obs,result,mode,phase,grade,now,identity=None,day=Non
             or any(x is not None and not _finite(x,0,10) for x in features)
             or not all(_finite(x,0,1) for x in coverage)
             or any(x is None and number(c)!=0 for x,c in zip(features,coverage))):reasons.append("Missing or invalid factors/coverage")
-        if grade=="FULL" and (any(x is None for x in features) or number(coverage[2])!=1 or number(coverage[3])!=1):reasons.append("Inconsistent full research grade")
+        v50=obs.get("profile")=="V5 FIXED / NOT OPTIMIZED" and ev.get("score_model")=="V5_ABSOLUTE"
+        if not v50 and grade=="FULL" and (any(x is None for x in features) or number(coverage[2])!=1 or number(coverage[3])!=1):reasons.append("Inconsistent full research grade")
         scores=[number(obs.get(k)) for k in ("rank_score","common_score","data_coverage")]
-        if any(x is None or not 0<=x<=100 for x in scores) or scores[2]<=0 or abs(scores[0]-scores[1]*scores[2]/100)>.15:reasons.append("Inconsistent earned score")
+        if any(x is None or not 0<=x<=100 for x in scores) or scores[2]<=0:reasons.append("Inconsistent earned score")
+        elif v50:
+            weights=(75,10,10,5) if mode=="Intraday" else (60,25,10,5)
+            tc=number(ev.get("technical_coverage"))
+            if tc is None or not 70<=tc<=100 or len(features)!=4 or len(coverage)!=4:reasons.append("Invalid V5 coverage")
+            else:
+                expected=sum(w*(number(f) or 0)/10*(1 if i==0 else (number(c) or 0)) for i,(w,f,c) in enumerate(zip(weights,features,coverage)))
+                expected_cov=(weights[0]*tc+sum(w*(number(c) or 0)*100 for w,c in zip(weights[1:],coverage[1:])))/100
+                if abs(scores[0]-expected)>.02 or abs(scores[0]-scores[1])>.02 or abs(scores[2]-expected_cov)>.11:reasons.append("Inconsistent V5 absolute score")
+        elif abs(scores[0]-scores[1]*scores[2]/100)>.15:reasons.append("Inconsistent earned score")
         if _stamp(ev.get("candle"))>when or _stamp(ev.get("research_scored_at"))>when:reasons.append("Future technical/research evidence")
         if obs.get("window_rule")==WINDOW_RULE and phase=="LIVE":
             for k in ("exchange_tick","last_trade","receive_time"):
@@ -260,6 +270,10 @@ class AuditedCalibration(AdaptiveCalibration):
             if company in seen:continue
             features=[number(row.get(k+" /10")) for k in FACTORS]
             cov=[1.,(number(row.get("Fundamental Coverage %")) or 0)/100,(number(row.get("Sector Coverage %")) or 0)/100 if features[2] is not None else 0.,1. if features[3] is not None else 0.]
+            if getattr(run,"simple_research",False):
+                # Technical score is already absolute earned points; news uses
+                # confidence coverage. Store exact observed V5 inputs separately.
+                cov[3]=(number(row.get("News Confidence %")) or 0)/100
             if features[0] is None or any(x is not None and not 0<=x<=10 for x in features):continue
             record={"identity":item["Exchange"]+":"+item["Symbol"],"company":company,"day":str(now.date()),"observed":now.isoformat(),"mode":run.mode,
                     "phase":phase,"grade":grade,"reference":ref,"features":features,"coverage":cov,"rank_score":rank_score,
@@ -267,7 +281,8 @@ class AuditedCalibration(AdaptiveCalibration):
                     "missing":str(row.get("Missing Parameters","")),"research_review":str(row.get("Research Review","")),
                     "profile":str(row.get("Calibration Profile","BASELINE")),"window_rule":WINDOW_RULE,
                     "evidence":{"capture_version":SHADOW_VERSION,"source":str(row.get("Data Source")),"candle":candle.isoformat(),"research_scored_at":str(row.get("Research scored at")),
-                                **({"exchange_tick":str(row.get("Last Tick Time")),"last_trade":str(row.get("Last Trade Time")),"receive_time":str(row.get("Receive Time"))} if phase=="LIVE" else {})}}
+                                **({"exchange_tick":str(row.get("Last Tick Time")),"last_trade":str(row.get("Last Trade Time")),"receive_time":str(row.get("Receive Time"))} if phase=="LIVE" else {}),
+                                **({"score_model":"V5_ABSOLUTE","technical_coverage":number(row.get("Technical Coverage %"))} if getattr(run,"simple_research",False) else {})}}
             if validate_shadow_record(record,None,run.mode,phase,grade,now):continue
             records.append(record);seen.add(company)
         n=0
