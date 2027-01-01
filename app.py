@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 
 APP_DIR=Path(__file__).resolve().parent
 load_dotenv(APP_DIR/".env")
-st.set_page_config(page_title="MarketPilot V4 | Live Master Report",page_icon="📈",layout="wide",
+st.set_page_config(page_title="MarketPilot V5.1.1 | Live Master Report",page_icon="📈",layout="wide",
                    initial_sidebar_state="auto")
 def get_secret(name,default=""):
     try: value=st.secrets.get(name)
@@ -177,7 +177,7 @@ try:
     service=get_report_service(get_secret("MP_CACHE_DIR") or str(APP_DIR/"data"/"runtime_cache"),
                                database_url,get_secret("MP_REQUIRE_DURABLE_STORAGE")=="1",persistent_volume)
 except (sqlite3.Error,OSError,ValueError):
-    st.title("MarketPilot V5.1")
+    st.title("MarketPilot V5.1.1")
     st.error("Research storage could not be opened. Check MP_DATABASE_URL, SSL, database access and requirements, or your persistent volume. No silent SQLite fallback.")
     if st.button("Retry research storage"):st.rerun()
     st.stop()
@@ -238,7 +238,7 @@ with st.sidebar:
         st.session_state.pop("kite_access_token",None)
         st.session_state.pop("kite_user_name",None)
         st.session_state.pop("mp_research_backup",None)
-        st.session_state.pop("mp_v46_export",None)
+        st.session_state.pop("mp_v46_export",None);st.session_state.pop("v50_export",None);st.session_state.pop("v50_export_request",None)
         st.session_state.pop("mp_saved_export",None)
         st.query_params.clear()
         st.rerun()
@@ -286,7 +286,7 @@ with st.sidebar:
         st.caption("Contains research history and saved reports, not stored Zerodha credentials. Keep the app and backup private.")
     st.caption("NSE 500 + BSE 500 only. No order placement.")
 
-st.title("MarketPilot V5.1 · Research Master Report")
+st.title("MarketPilot V5.1.1 · Research Master Report")
 st.caption("NSE 500 + BSE 500 • one-click technical, fundamental, news, sector and consistency analysis")
 controls,stop_control=st.columns([3,1])
 can_generate=bool(api_key and api_secret and encrypted_ready and (request_token or access))
@@ -296,7 +296,7 @@ current=service.controller.current()
 if stop_control.button("Stop Report",use_container_width=True,disabled=not bool(current and current.api_key==api_key and current.access==access),key="mp_stop"):
     service.stop()
     st.session_state["mp_auto_resume_blocked"]=True
-    st.session_state.pop("mp_v46_export",None)
+    st.session_state.pop("mp_v46_export",None);st.session_state.pop("v50_export",None);st.session_state.pop("v50_export_request",None)
     st.rerun()
 # Resume the last used mode after a server/browser restart when a stored token
 # and previous report exist. A deliberate Stop remains stopped in this session.
@@ -331,7 +331,7 @@ if generate or resume:
             if upload is not None:
                 try: save_uploaded_members(read_bse_csv(upload.getvalue()))
                 except OSError: st.warning("Uploaded BSE list is valid for this run but could not be saved on this server.")
-            st.session_state.pop("mp_v46_export",None)
+            st.session_state.pop("mp_v46_export",None);st.session_state.pop("v50_export",None);st.session_state.pop("v50_export_request",None)
             st.success(f"Automatic report started: {len(universe.mapped)} / {len(universe.inventory)} instruments mapped. Automatic Live / Post Market analysis is in progress.")
     except SetupError as exc:
         st.error(str(exc))

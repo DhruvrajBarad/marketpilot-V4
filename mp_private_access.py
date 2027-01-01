@@ -151,10 +151,10 @@ def require_owner_access(st, verifier, limiter_factory):
     # Drop previously unlocked data on expiry, verifier rotation or bad marker.
     # Also discard state from the old optional-password version.
     if AUTH_KEY in st.session_state or "mp_private_app_authorized" in st.session_state or any(
-        key in st.session_state for key in ("kite_access_token","mp_research_backup","mp_v46_export","mp_saved_export")
+        key in st.session_state for key in ("kite_access_token","mp_research_backup","mp_v46_export","mp_saved_export","v50_export","v50_export_request")
     ):
         clear_private_session(st)
-    st.title("MarketPilot V4.9.2 · Private")
+    st.title("MarketPilot V5.1.1 · Private")
     if parse_verifier(verifier) is None:
         st.warning("Private access is not configured. Contact the app owner.")
         st.stop()

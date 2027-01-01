@@ -1,2 +1,8 @@
-# MarketPilot V5.1 Simple – Live Audited
-પ્રથમ `V51_LIVE_AUDIT_GU.md` વાંચો: 01-01-2027 actual Zerodha/Streamlit audit, new fixes and data-quality limitations. `V50_SIMPLE_GU.md` documents all earlier V5 scoring and performance changes. Aggregate only: `V51_LIVE_AUDIT_AGGREGATE.json`. All source files replace together; do not upload runtime DB or secrets. Keep existing encrypted daily Zerodha token / owner security configuration and durable PostgreSQL data. Run `verify_release.py` and all regression tests before deployment.
+# MarketPilot V5.1.1 – Production responsiveness
+
+Primary entry: app.py. See V511_PRODUCTION_FIXES_GU.md for the incremental
+changes after live V5.1 testing. Preserve private Streamlit Secrets, the
+existing BSE index membership file, and durable research store.
+Run: python verify_release.py; python -m unittest discover -s tests -q.
+Production deployment and runtime testing of this follow-up must be verified
+separately. No order placement or Yahoo price fallback.

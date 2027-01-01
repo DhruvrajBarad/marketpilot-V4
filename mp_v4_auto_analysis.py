@@ -402,7 +402,7 @@ class AutoAnalysisRun:
                     intraday=pd.DataFrame();five=pd.DataFrame()
                     if self.mode=="Intraday":
                         requested_at=self.now()
-                        intraday=warm_intraday(self,token,requested_at,"15minute",90 if self.cache is not None else 14)
+                        intraday=warm_intraday(self,token,requested_at,"15minute",45 if getattr(self,"simple_research",False) else 90 if self.cache is not None else 14)
                         if len(intraday)<60: raise ValueError("Intraday warm-up requires 60 completed candles")
                         if not getattr(self,"stable_research",False):
                             try:
@@ -423,6 +423,10 @@ class AutoAnalysisRun:
                         self.history[token]={"day":now.date(),"daily":daily,"intraday":intraday,"five":five,"factors":factors}
                         self.history_errors.pop(token,None); self.history_retry.pop(token,None)
                     warmed_since_repair+=1
+                    if getattr(self,"simple_research",False):
+                        try:self._technical_one(token)
+                        except Exception as exc:
+                            with self.lock:self.tech_errors[token]=f"{type(exc).__name__}: {exc}"[:150]
                 except Exception as exc:
                     with self.lock:
                         self.history_errors[token]=f"{type(exc).__name__}: {exc}"[:150]
@@ -932,7 +936,7 @@ class AutoAnalysisController:
                             if t not in new.items or old.items.get(t)!=new.items[t] or h.get("day")!=new.now().date():continue
                             daily=h.get("daily")
                             if daily is None or daily.empty:continue
-                            new.history[t]={**h,"intraday":pd.DataFrame(),"five":pd.DataFrame()}
+                            new.history[t]={**h,"intraday":h.get("intraday",pd.DataFrame()),"five":h.get("five",pd.DataFrame())}
                     new.research={t:{p:e for p,e in v.items() if p=="fundamental" or p=="news" and new.mode==old.mode or p=="sector" and type(new)==type(old) and new.mode==old.mode and not post}
                                   for t,v in old.research.items() if t in new.items and old.items.get(t)==new.items.get(t)}
                     new.archive={t:dict(v) for t,v in old.archive.items() if t in new.items and old.items.get(t)==new.items[t]}

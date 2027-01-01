@@ -7,6 +7,7 @@ from mp_v43_stable import StableLiveRun, StablePostRun, finalized_bars, expected
 from mp_v4_session import session_for
 from mp_v4_freshness import evaluate_tick
 from mp_v41_research import number, trend, rvol, liquidity, momentum
+from mp_v47_research import medium_term
 from mp_v41_filings import adjusted_history
 from mp_v4_trade_report import levels
 from mp_v4_postmarket import completed_bars
@@ -195,9 +196,12 @@ class SimpleLiveRun(SimpleMixin,StableLiveRun):
                 if t not in self.history:continue
                 buy=self.rows.get(t,{}).get("Recommendation") in {"BUY WATCH","STRONG BUY"}
                 field="intraday" if self.tech.get(t,{}).get("Candle time")!=e else "five" if buy and self.entry5.get(t,(None,None))[1]!=e5 else None
-                if field and self.simple_repair.get((t,field))!=(e if field=="intraday" else e5):break
+                if field:
+                    target=e if field=="intraday" else e5
+                    attempted=self.simple_repair.get((t,field))
+                    if attempted is None or attempted[0]!=target or now>=attempted[1]:break
             else:return False
-            self.simple_repair[(t,field)]=e if field=="intraday" else e5;h=self.history[t];base=h.get(field,pd.DataFrame())
+            self.simple_repair[(t,field)]=(e if field=="intraday" else e5,now+timedelta(seconds=90));h=self.history[t];base=h.get(field,pd.DataFrame())
         try:
             from mp_v47_cache import warm_intraday
             interval="15minute" if field=="intraday" else "5minute"
@@ -250,7 +254,10 @@ class SimpleLiveRun(SimpleMixin,StableLiveRun):
             if raw.empty or raw.index[-1]!=e or not pd.date_range(current.start,e,freq="15min").isin(raw.index).all():return
         tech=simple_technical(raw,daily,self.mode,now)
         if not tech:return
-        tech.update(h.get("factors",{}));tech.update(long_factors(daily,tech.get("ATR")))
+        tech.update(h.get("factors",{}))
+        if self.mode=="Swing" and "Medium Term Evidence" not in tech:
+            tech.update(medium_term(daily,self.benchmarks.get(self.items[t]["Exchange"])))
+        tech.update(long_factors(daily,tech.get("ATR")))
         tech.update({"Market Regime":self.regimes.get(self.items[t]["Exchange"],"UNKNOWN"),"_calibration_profile":self.calibration_profile,"Intraday Eligible":self.items[t].get("Intraday Eligible",True)})
         if self.mode=="Intraday":tech["Session Return %"]=round(100*(float(raw.Close.iloc[-1])/float(daily.Close.iloc[-1])-1),2)
         with self.lock:

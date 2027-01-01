@@ -10,7 +10,7 @@ def render(service,key,access,mode):
     if run is None or frame is None or frame.empty:
         st.info("Preparing the V4 report.");return
     post=bool(getattr(run,"is_post",False));now=run.now()
-    st.caption(f"V5.1 Simple · {mode} · "+(f"POST MARKET — {run.session.day} · last completed Zerodha session" if post and run.session else f"LIVE — {now.strftime('%H:%M:%S IST')} · 60-second freshness"))
+    st.caption(f"V5.1.1 Simple · {mode} · "+(f"POST MARKET — {run.session.day} · last completed Zerodha session" if post and run.session else f"LIVE — {now.strftime('%H:%M:%S IST')} · 60-second freshness"))
     short=service.shortlist(key,access,mode,frame,run)
     fresh=frame["Feed Status"].eq("HISTORICAL" if post else "LIVE")
     a,b,c,d=st.columns(4)
@@ -18,6 +18,10 @@ def render(service,key,access,mode):
     status,_,_,_=service.manager.snapshot()
     mapping=int(frame["Mapping Status"].eq("MAPPED").sum())
     st.caption(f"Mapped {mapping}/{len(frame)} · Feed: {'market closed' if post else status} · Research scores use completed candles; missing factors earn zero points.")
+    if mode=="Intraday" and not post:
+        loaded=int(frame["History Status"].eq("READY").sum())
+        completed=int(frame["Last Candle Time"].notna().sum()) if "Last Candle Time" in frame else 0
+        if completed<mapping:st.caption(f"15m history loaded: {loaded}/{mapping} · Technical calculated: {completed}/{mapping}. Rankings require the latest verified candle plus a fresh trade.")
     if mapping<len(frame):st.caption(f"{len(frame)-mapping} constituents remain unmapped; full report shows exact mapping status. No alternative exchange price substitution.")
     if not post and not fresh.any():st.warning("No fresh Zerodha trades yet. No stale prices are ranked.")
     if post:st.info("Post-market watchlist only. Revalidate against fresh prices next session.")
@@ -38,12 +42,18 @@ def render(service,key,access,mode):
         details=st.checkbox("Show data-source and research details",key="v50_detail")
         st.dataframe(filtered(frame) if details else filtered(frame).reindex(columns=MASTER),hide_index=True,use_container_width=True,height=480)
     with st.expander("Report export"):
-        if st.button("Prepare Excel",key="v50_prepare"):
-            st.session_state["v50_export"]=(key,mode,now.isoformat(),make_excel(frame,short))
+        def request_export():
+            st.session_state["v50_export_request"]=(key,mode,id(run))
+        st.button("Prepare Excel",key="v50_prepare",on_click=request_export)
+        if st.session_state.get("v50_export_request")==(key,mode,id(run)):
+            # Persist the user click across a fast fragment rerun. Clear the
+            # request only after a replacement snapshot has been built.
+            st.session_state["v50_export"]=(key,mode,id(run),now.isoformat(),make_excel(frame,short))
+            st.session_state.pop("v50_export_request",None)
         export=st.session_state.get("v50_export")
-        if export and export[:2]==(key,mode):
-            st.download_button("Download Excel",export[3],file_name=f"MarketPilot_V5_{mode}.xlsx",key="v50_xlsx")
-            st.caption(f"Snapshot: {export[2]}")
+        if export and len(export)==5 and export[:3]==(key,mode,id(run)):
+            st.download_button("Download Excel",export[4],file_name=f"MarketPilot_V5_1_1_{mode}.xlsx",key="v50_xlsx")
+            st.caption(f"Snapshot: {export[3]}")
     with st.expander("Score and risk rules"):
         st.caption("Intraday: technical 75%, fundamental 10%, sector 10%, news 5%. Swing: 60%, 25%, 10%, 5%. These fixed weights are starting heuristics, not optimized probabilities.")
         st.caption("Levels are ATR/market-structure scenarios, not orders or guaranteed outcomes. A watch with incomplete evidence is explicitly unconfirmed. News and market prices are best-effort; no claim of exhaustive coverage.")

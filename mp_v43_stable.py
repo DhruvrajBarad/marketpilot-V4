@@ -192,6 +192,8 @@ class StableMixin(EventMixin):
             plans=dict(self.plans);techs=dict(self.tech);research={t:dict(v) for t,v in self.research.items()}
             alerts={t:dict(e) for t,e in self.urgent_alerts.items()}
             partial=dict(self.rows);entry5=dict(self.entry5);errors=dict(self.history_errors);latches=dict(self.latches);history=set(self.history);technical_errors=dict(self.tech_errors)
+            if getattr(self,"simple_research",False) and self.mode=="Intraday" and not post:
+                history={t for t,h in self.history.items() if len(h.get("intraday",()))>=60}
         output=[]
         for t,item in self.items.items():
             tick=ticks.get(t) or {};q=evaluate_tick(tick,now,live_open and t in sub)
@@ -211,6 +213,9 @@ class StableMixin(EventMixin):
                  "History Status":"READY" if t in history else "RETRY" if t in errors else "PENDING",
                  "Research attempted components":sum(p in re for p in PARTS),"News Coverage Method":(re.get("news",{}).get("value") or {}).get("News Coverage Method","PENDING"),"Current Event Risk":current_risk,
                  "Analysis Status":"RESEARCH PENDING","Calculation Detail":technical_errors.get(t,errors.get(t,"")),"Recommendation":"DATA INCOMPLETE","Trade Confirmation":"DATA INCOMPLETE","_rankable":False}
+            if simple and not tech and not post and self.mode=="Intraday" and expected is not None and t in history:
+                row["Analysis Status"]="LATEST COMPLETED CANDLE PENDING"
+                if not row["Calculation Detail"]:row["Calculation Detail"]="15m history loaded; waiting for verified current-session candle coverage"
             if not tech and not post and self.mode=="Intraday" and current_session and expected is None:
                 row.update({"Analysis Status":"WAITING FIRST COMPLETED 15m","Calculation Detail":"First eligible 15m candle after "+(current_session.start+timedelta(minutes=16)).strftime("%H:%M IST")})
             if tech:
